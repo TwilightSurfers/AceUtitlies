@@ -483,3 +483,29 @@ Units listed in an `implementation` `uses` clause take precedence over interface
 - `Point` (the `POINT` record type, so `Point(1, 2)` is a syntax error) → write `Classes.Point(1, 2)`.
 - `LoadLibrary` → write `dynlibs.LoadLibrary` when loading by `string`.
 - Don't name locals after form properties (`Visible`, `Caption`, ...): FPC reports "Duplicate identifier".
+
+---
+
+## 17. Startup Performance, Binary Detection, Flicker-Free Refreshes & IDE Hygiene (v1.6.0)
+
+### 1. Defer Win32 Handle Allocation in `FormCreate`
+- Accessing `Self.Handle` or `StatusBar1.Handle` early in `FormCreate` forces LCL to allocate Win32 HWNDs for the form and every child control on all tabs before `LoadAllOptions` configures `PageControl1.Style`, `TabHeight`, active tab, or theme colors.
+- **Rule**: Run `LoadAllOptions` first, then attach `SetProp(Handle, ACE_WINDOW_PROP, 1)`, `EnableWindowMessagesForElevation`, `SetWindowSubclass` (MainForm & StatusBar), and DWM/UxTheme dark titlebar at the end of `FormCreate`.
+
+### 2. Lazy Initialization of Heavy Subsystems
+- **Syntax Highlighters**: Neither `TfrmMain` nor `TfrmPreview` instantiates all 20 highlighters on startup; both use `GetOrCreateHighlighter(Index)` to create and theme highlighters on first use.
+- **Inactive Tabs**: Context Menu registry scanning (`FContextMenuScanned`), About tab resources/memos (`FAboutLoaded`), and Explorer's initial folder load (`FExplorerInitialized`) run lazily when their tab is actually shown.
+- **Shell Icons**: `ShellListViewExplorerFileAdded` uses `GetExplorerIconIndex` with an extension cache (`FExpIconCache`) and `SHGFI_USEFILEATTRIBUTES` for folders and standard extensions; only per-file icon types (`.exe`, `.ico`, `.lnk`, `.cur`, `.ani`, `.scr`, `.cpl`) query disk paths.
+
+### 3. Flicker-Free Refreshes & Cached Control Theming
+- Wrap Explorer repopulate/sort/autofit (`NavigateExplorerTo`, `RefreshExplorerView`, `SetExplorerSort`, `DeferredExplorerSort`) and runtime `ApplyTheme` in `WM_SETREDRAW(False)` / `WM_SETREDRAW(True)` followed by `RedrawWindow(..., RDW_ERASE or RDW_FRAME or RDW_INVALIDATE or RDW_ALLCHILDREN)`. Never call `Application.ProcessMessages` mid-navigation.
+- Cache themed window handles (`FThemedLV*`, `FThemedTV*`, cleared on `ApplyTheme`) so `PageControl1Change` does not re-send `SetWindowTheme` / `WM_THEMECHANGED` on every tab switch.
+- Diff-check `StatusBar1.Panels[i].Text` before assigning in `UpdateKeyboardAndTimerStatus`, cache Notepad's character count (`FCachedCharCount`) instead of calling `Length(SynEdit1.Text)` on every caret move, and debounce Quick Notes disk writes (`FlushQuickNotesIfDirty`).
+
+### 4. Authoritative Binary Detection (`AceCore.pas`)
+- Never classify files as text by checking only for `#0` bytes in the first 1 KB (compressed formats like `.bz2` and high-entropy blobs can lack `#0` in the first 1 KB).
+- Use `AceCore.IsFileLikelyText` / `IsBufferText` / `IsPreviewableFilePath` everywhere (Explorer, Search, Preview, Notepad). Cap preview reads (`LoadPreviewLines`) at 128 KB, and use `frmPreview.ShowNoActivate` for auto-previews so arrow-key browsing keeps focus in the list.
+
+### 5. Explorer Selection Safety & Lazarus IDE Editability
+- **Selection Safety**: Use `GetExplorerSelectedItemPath` (returns `''` when `ShellListViewExplorer.Selected = nil`) for Delete, Rename, Copy, and Open actions—never `GetExplorerSelectedPath`, which falls back to `ShellListViewExplorer.Root` (the current folder itself).
+- **Lazarus IDE Hygiene**: Keep every visual control and toolbar button declared in `.lfm` with a 1-to-1 match to published fields in `.pas` (no orphan fields or runtime-only toolbar layouts) so human developers can edit `MainForm.lfm` and `PreviewForm.lfm` cleanly in the Lazarus Form Designer.

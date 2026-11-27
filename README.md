@@ -18,21 +18,21 @@
 Microsoft keeps hijacking file associations in Windows 11 using hidden `UserChoice` / `UserChoiceLatest` registry keys, forcing files to open in modern UWP Notepad even after you set your defaults. Ace's Utilities fixes this once and for all:
 - **Take Back Stolen File Associations**: Reclaims `.txt`, `.md`, and `.markdown` defaults with a single click. Wipes out the Windows 11 `UserChoiceLatest` hijack, registers clean ProgIDs, and broadcasts shell notifications—**100% per-user with zero admin rights and zero reboots**.
 - **Per-User Shell Verb Scanner**: Audits all registered context menu entries in `HKCU\Software\Classes` across `*` (all files), `Directory` (folders), `Background`, `.txt`, `.md`, and registered `Applications`.
-- **Stale / Orphaned Entry Detection**: Automatically parses target commands and inspects the filesystem to flag dead entries whose executables no longer exist (e.g., from uninstalled or renamed apps).
+- **Stale / Orphaned Entry Detection**: Automatically parses target commands, expands Windows environment variables (`%SystemRoot%`, `%ProgramFiles%`, etc.), and inspects the filesystem to flag dead entries whose executables no longer exist (e.g., from uninstalled or renamed apps).
 - **One-Click Stale Purge**: Instantly cleans out all orphaned shell verbs in one click.
-- **Edit & Remap Commands**: Modify display labels and repoint command-line paths for any user context menu item directly from the UI.
+- **Edit & Remap Commands**: Modify display labels and repoint command-line paths for any user context menu item (including `Applications` scope entries) directly from the UI.
 - **Context Menu Toggle**: Add or remove "Open with Ace's Utilities" from Explorer right-click menus on the fly.
 - **Headless CLI Registration**: Supports `/register` and `/unregister` flags for silent scripting or automated deployment.
 
 ### 🔍 2. Real Windows File Search (That Actually Works)
 Tired of Windows Search indexing freezes, search loops, or failing to find files that are right in front of you?
-- **Fast Traversal Engine**: Safe Breadth-First Search (BFS) directory walker.
-- **Instant & Non-Blocking Stop**: Responsive UI polling every 50ms ensures clicking "Stop" cancels deep searches instantaneously without freezes or Windows "(Not Responding)" lockups.
+- **Fast Traversal & Batched Results**: Safe Breadth-First Search (BFS) directory walker with batched ListView insertion for flicker-free updates even across thousands of matches.
+- **Instant & Non-Blocking Stop**: Responsive UI polling every 60ms ensures clicking "Stop" cancels deep searches instantaneously without freezes or Windows "(Not Responding)" lockups.
 - **Pre-Parsed Pattern Engine**: Pattern lists are compiled once per search, eliminating per-file memory churn and boosting traversal speeds.
 - **Smart Directory Detection**: Pasting a full file path (or quoted path) into the search directory field automatically resolves to its parent folder.
 - **Junction Point & Symlink Protection**: Automatically skips NTFS reparse points (`FILE_ATTRIBUTE_REPARSE_POINT` `$400`), avoiding endless recursion loops common in Windows 11 user directories (e.g. `Application Data`).
 - **Flexible Pattern Matching**: Type `*.pas` or simply `MainForm`—terms without explicit wildcards automatically perform substring searches. Multiple patterns can be delimited by semicolons (`*.pas;*.lpr;*.md`).
-- **Content Search**: Full-text scanning inside files with configurable case sensitivity and graceful stopping.
+- **Streaming Content Search**: Fast 64 KB chunked full-text scanning with overlap, configurable case sensitivity, automatic binary skipping, and instant cancellation.
 - **Interactive Multi-Column Header Sorting**: Click any column (**File Name**, **Folder**, **Size**, **Modified Date**, **Type**) to sort Ascending (`▲`) or Descending (`▼`). File sizes sort by true numeric byte count (so 10 MB correctly sorts higher than 2 KB).
 - **Directory Tree & Quick Buttons**: Includes a full `TShellTreeView`, directory browse dialog, and one-click quick jump buttons for `C:\`, User Home, and Desktop.
 - **Rich Results Context Menu**: Right-click any search result to Open in Notepad, Reveal in Explorer, Open / Run File, **Copy Filename Only**, **Copy File Path Only**, or **Copy File Path and Name** (with multi-item selection clipboard support).
@@ -42,19 +42,20 @@ Frustrated by modern Windows Explorer hiding folders or switching views? The Rea
 - **Folders First & Permanent Details View**: Reliable directory navigation where folders always stay grouped at the top and detailed columns (Name, Size, Modified, Type) stay fixed.
 - **Always Sorted, Your Way**: Listings open sorted by **Type** by default (folders first, then files grouped by extension). Click any column header or use **Go → Sort By** to sort by Name, Size, or Date Modified (sizes and dates start largest / newest first). Your choice is remembered, and the order holds after refresh, rename, delete, and new folder.
 - **Smart Address Bar**: Paste full file paths, filenames, or quoted paths (e.g. `"C:\Users\User\Desktop\unfollow-day1.md"` or `C:\file.txt`) directly into the path edit. The Explorer intelligently detects whether the input is a file or folder, navigates to the parent directory, auto-selects the file in the list, and opens it in the floating Live Preview window.
-- **Full Navigation Stack**: Back, Forward, Up, and Refresh buttons with dynamic history management.
-- **Quick Jump Chips**: One-click jump buttons for Desktop, Downloads, Documents, Pictures, Drive `C:\`, and User Home.
+- **Full Navigation Stack (`◀ Back` / `Fwd ▶` / `▲ Up` / `⟳ Refresh`)**: Clearly labeled toolbar buttons with deduplicated history (`TNavHistory`), dynamic tooltips showing destination folders, mouse Back/Forward thumb button support (`WM_APPCOMMAND`), drive-root detection for Up, and flicker-free refreshes that preserve your current selection.
+- **Fast Cached Shell Icons**: Uses extension-cached `SHGetFileInfoW` (`SHGFI_USEFILEATTRIBUTES`) so large folders load and refresh instantaneously without hitting disk for every icon.
+- **Quick Jump Chips**: One-click jump buttons for Desktop, Downloads, Documents, Pictures (resolving OneDrive/Known Folder redirects), Drive `C:\`, and User Home.
 - **Custom Default Startup Folder**: Set your favorite starting location (e.g., Desktop or Project root) with a single click of "Set Default".
-- **Floating Preview & Context Actions**: Dedicated Preview button, Recycle Bin deletion, in-place rename, and seamless "Open in Notepad" tab routing.
-- **Keyboard Navigation**: `Alt+Left` / `Alt+Right` back and forward, `Alt+Up` (or Backspace) up one level, `Alt+Home` default folder, `Ctrl+L` address bar, `F5` refresh, `Ctrl+Shift+N` new folder, and `Ctrl+F` to search the folder you are browsing.
+- **Floating Preview & Context Actions**: Dedicated Preview button, multi-select Copy Path / Copy Name / Recycle Bin deletion, validated rename and new folder creation, and seamless "Open in Notepad" tab routing.
+- **Keyboard & Mouse Navigation**: `Alt+Left` / `Alt+Right` (or mouse Back/Forward buttons), `Alt+Up` (or Backspace) up one level, `Alt+Home` default folder, `Ctrl+L` address bar, `F5` refresh, `Ctrl+Shift+N` new folder, and `Ctrl+F` to search the folder you are browsing.
 
 ### 👁️ 4. Floating Live File Preview Window
-Preview files dynamically on a single click without blocking the main search window:
-- **Modeless Floating Window**: Stays open side-by-side with your search list; click any result and the preview updates instantaneously.
+Preview files dynamically on a single click without blocking or stealing focus from the main window:
+- **Modeless, Non-Focus-Stealing Floating Window**: Stays open side-by-side with Explorer or Search; arrow-key through files smoothly while the preview updates in real time.
 - **Image Previews**: Seamless native rendering for `.png`, `.jpg`, `.jpeg`, `.bmp`, `.ico`, and `.gif` with proportional scaling, dimension readouts (`Width x Height`), and file size.
 - **PDF Previews**: Full page rendering through [PDFium](https://pdfium.googlesource.com/pdfium/) (the engine inside Chrome). Pages fit the window and re-render on resize. Browse with **◀ Prev / Next ▶**, the mouse wheel, or `PgUp` / `PgDn` / `Home` / `End`. Password-protected or damaged PDFs show a clear message. Without `pdfium.dll`, the preview falls back to the Windows shell thumbnail of the first page when one is available. Files are read into memory, so a previewed PDF is never locked and can still be renamed or deleted.
-- **Syntax-Highlighted Code & Text Previews**: Read-only `TSynEdit` preview displaying the first 300 lines with line numbers and auto-detected syntax coloring for Pascal, Python, HTML/XML, CSS, JavaScript, JSON, SQL, Batch, INI, and Markdown.
-- **Binary & Document File Cards**: Displays the high-resolution Windows Shell icon (`SHGetFileInfo`), file metadata, and a 16-column Hex + ASCII byte peek of the file header.
+- **Bounded Syntax-Highlighted Code & Text Previews**: Read-only `TSynEdit` preview streaming at most 128 KB to display the first 300 lines with line numbers and auto-detected syntax coloring (lazy-loaded across 20 languages).
+- **Strict Binary Protection & Clean Info Cards**: Known binary extensions, binary magic headers (`%PDF-`, `ELF`, `PK`, `BZh`, `SQLite`, etc.), control bytes, and high-entropy non-UTF-8 files are never rendered as garbled text. Auto-preview skips popping up on binaries; when already open, binaries display a clean file info card with Windows Shell icon and metadata.
 - **"Open in Editor" Quick Action**: One click jumps straight into the built-in Notepad editor tab.
 - **Enable / Disable Toggle**: Easily toggle live preview on or off with the search option checkbox.
 
@@ -66,15 +67,15 @@ A complete text and code editor powered by `TSynEdit`:
   - Python (`.py`, `.pyw`, `.pyi`)
   - JavaScript, TypeScript & JSON (`.js`, `.jsx`, `.ts`, `.tsx`, `.json`, `.json5`)
   - HTML & Web Templates (`.html`, `.htm`, `.vue`, `.svelte`, `.twig`)
-  - XML & SVG (`.xml`, `.svg`, `.xaml`, `.plist`, `.csproj`, `.config`)
+  - XML & SVG (`.xml`, `.svg`, `.xaml`, `.plist`, `.csproj`, `.config`, `.lpi`, `.lps`)
   - CSS & Stylesheets (`.css`, `.scss`, `.sass`, `.less`)
   - PHP (`.php`, `.phtml`)
-  - C, C++, C# & Arduino (`.c`, `.cpp`, `.h`, `.hpp`, `.cs`, `.ino`)
+  - C, C++, C#, Go, Rust & Arduino (`.c`, `.cpp`, `.h`, `.hpp`, `.cs`, `.go`, `.rs`, `.ino`)
   - Java, Kotlin & Groovy (`.java`, `.kt`, `.kts`, `.gradle`)
-  - SQL & Databases (`.sql`, `.ddl`, `.pgsql`, `.sqlite`)
+  - SQL & Databases (`.sql`, `.ddl`, `.dml`, `.pgsql`, `.plsql`)
   - Windows Batch (`.bat`, `.cmd`)
   - INI, Config, YAML & TOML (`.ini`, `.cfg`, `.conf`, `.toml`, `.yaml`, `.yml`, `.editorconfig`)
-  - Unix Shell Scripts (`.sh`, `.bash`, `.zsh`)
+  - Shell & PowerShell Scripts (`.sh`, `.bash`, `.zsh`, `.ps1`, `.psm1`, `.psd1`)
   - Perl (`.pl`, `.pm`)
   - Visual Basic (`.vb`, `.vbs`, `.bas`)
   - Unified Diff & Patches (`.diff`, `.patch`)
@@ -93,7 +94,8 @@ A complete text and code editor powered by `TSynEdit`:
 - **Smart Default File Name on Save**: When saving an untitled file, the Save dialog automatically pre-fills a clean 8-character default filename extracted from the first line of text (filtering out Windows and Linux illegal filename characters such as `\ / : * ? " < > |`), saving user time while preserving full customization.
 - **Instant Single-Instance File Opening via Windows Shell**: Right-clicking any file in Windows Explorer and choosing "Open with Ace's Utilities", opening associated `.txt`/`.md` files, or passing file paths via command line while Ace's Utilities is already running seamlessly opens the file in the active Notepad editor. Powered by high-speed Win32 `WM_COPYDATA` IPC with window subclassing, elevation filters, automatic system tray unhiding, and dirty-tracking save prompts.
 - **Dynamic Document Title Display**: The main window title bar dynamically updates with the currently open document (`Ace's Utilities - Filename.txt`) and dirty flag indicator (`Ace's Utilities - *Filename.txt`), providing clear document visibility across the Windows taskbar and Alt+Tab switcher.
-- **Status Bar**: Live line number, column number, character count, UTF-8 indicator, and modified state tracker.
+- **Binary & Large-File Safety**: Refuses to open binary files in the text editor and prompts before loading text files over 20 MB.
+- **Status Bar**: Live line number, column number, O(1) cached character count, UTF-8 indicator, and modified state tracker.
 
 ### 🌙 6. Native Windows 11 Dark Mode
 - **Native DWM Titlebar**: Integrates directly with Windows 11 Desktop Window Manager (`DwmSetWindowAttribute` via `dwmapi.dll`) for a true dark window frame.
@@ -128,7 +130,7 @@ A complete text and code editor powered by `TSynEdit`:
   - `Last 4 memory`, `Last 3 memory`, `Last 2 memory`, or `Only one`: Keeps precisely the requested history depth.
 - **Non-Blocking Clipboard Tracking**: Uses Windows clipboard sequence monitoring (`GetClipboardSequenceNumber`) to detect system-wide cuts and copies without hooks, thread contention, or UI hangs.
 - **One-Click Transfer to Notepad**: Transfer any memory fragment or note directly into the Notepad tab (inserts at cursor, replaces selection, or appends). Automatically flags the document as **unsaved** (`*Filename.txt` or `*Untitled Document` and `Modified` status) so changes are never lost.
-- **Persistent Quick Notes Scratchpad**: A dedicated notes memo on the right side auto-saves directly to `AceUtils_Notes.txt` and reloads on startup.
+- **Persistent Quick Notes Scratchpad**: A dedicated notes memo on the right side with debounced auto-save to `AceUtils_Notes.txt` (plus immediate flush on tab change and exit) and reload on startup.
 - **Rich Context Menu & Actions**: Right-click menu and toolbar buttons provide quick options to copy fragments back to the clipboard, append to Quick Notes, delete individual items, clear memory, or transfer to Notepad.
 
 ---
@@ -212,6 +214,7 @@ You can also open `AceUtils.lpi` in the Lazarus IDE on Linux and press **F9** to
 Remove-Item -Force .\*.ppu, .\*.o -ErrorAction SilentlyContinue
 
 # 2. Clean rebuild (32-bit i386-win32 with the default Lazarus install)
+#    Use C:\lazarus\lazbuild.exe if lazbuild is not on your PATH
 lazbuild -B AceUtils.lpi
 
 # 3. Keep the alternate executable name in sync
@@ -235,7 +238,7 @@ powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
 
 On Linux run `lazbuild -B tests/AceTests.lpi && tests/bin/AceTests --all --format=plain`.
 
-The script builds `tests/AceTests.lpi` (an fpcunit console runner), copies `pdfium.dll` next to it, and runs every test. It covers search patterns, path cleanup, list formatting, Explorer sort order, tab cycling, recent files, and real PDF rendering (page count, sizes, pixels, error codes, no file locking). The exit code is non-zero on any failure.
+The script builds `tests/AceTests.lpi` (an fpcunit console runner), copies `pdfium.dll` next to it, and runs all 81 unit tests. It covers search patterns, path cleanup, parent directory & filename validation, `TNavHistory` Back/Forward navigation, strict binary vs. text detection, list formatting, Explorer sort order, tab cycling, recent files, and real PDF rendering (page count, sizes, pixels, error codes, no file locking). The exit code is non-zero on any failure.
 
 ### Compile via Lazarus IDE (Windows or Linux)
 1. Open Lazarus.

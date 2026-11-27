@@ -15,7 +15,7 @@ uses
   SynHighlighterTeX, SynHighlighterLFM, SynHighlighterPo,
   SynGutter, SynGutterBase, SynGutterLineNumber, SynGutterCodeFolding,
   LConvEncoding, LazUTF8, LCLType,
-  ImgList, LCLIntf, SynHighlighterMarkdown, LMessages;
+  ImgList, LCLIntf, SynHighlighterMarkdown, LMessages, AceCore;
 
 const
   ACE_IPC_MAGIC = $41434531; // 'ACE1'
@@ -146,7 +146,6 @@ type
     miCopyFileName: TMenuItem;
     miCopyFilePath: TMenuItem;
     miCopyFullPath: TMenuItem;
-    miCopyPath: TMenuItem;
 
     TrayIcon1: TTrayIcon;
     pmTray: TPopupMenu;
@@ -521,7 +520,6 @@ type
     procedure miCopyFileNameClick(Sender: TObject);
     procedure miCopyFilePathClick(Sender: TObject);
     procedure miCopyFullPathClick(Sender: TObject);
-    procedure miCopyPathClick(Sender: TObject);
 
     // Context Menu Management Events
     procedure PageControl1Change(Sender: TObject);
@@ -655,11 +653,24 @@ type
     FIsModified: Boolean;
     FWrapPlugin: TLazSynEditLineWrapPlugin;
     FCustomFontColor: TColor;
+    FCachedCharCount: Integer;
+    FDefaultOpenFilter: string;
 
-    // Dark Mode State
+    // Dark Mode & Lazy Init State
     FDarkMode: Boolean;
+    FStartupThemeApplied: Boolean;
+    FContextMenuScanned: Boolean;
+    FAboutLoaded: Boolean;
+    FExplorerInitialized: Boolean;
+    FExpNeedsSort: Boolean;
     FAllowClose: Boolean;
     FCheckBoxLabels: array of TLabel;
+    FThemedLVResults: PtrUInt;
+    FThemedLVExplorer: PtrUInt;
+    FThemedLVMemory: PtrUInt;
+    FThemedLVContext: PtrUInt;
+    FThemedTVSearch: PtrUInt;
+    FThemedTVExplorer: PtrUInt;
 
     // Highlighters
     FHighlighterPas: TSynPasSyn;
@@ -704,8 +715,11 @@ type
     function SaveCurrentFile: Boolean;
     function PromptSaveIfModified: Boolean;
     procedure ApplyListFormatting(ANumbered: Boolean);
+    procedure RecalcNotepadCharCount;
     procedure UpdateNotepadStatus;
     procedure UpdateSaveButtonState;
+    function GetOrCreateHighlighter(AIndex: Integer): TSynCustomHighlighter;
+    procedure ApplySingleHighlighterTheme(AIndex: Integer; ADark: Boolean);
     procedure AutoDetectHighlighter(const AFileName: string);
     procedure ApplySyntax(Index: Integer);
     procedure ApplyHighlighterTheme(ADark: Boolean);
@@ -742,12 +756,13 @@ type
   private
     // The Real Explorer State & Helpers
     FExpDefaultFolder: string;
-    FExpHistory: TStringList;
-    FExpHistoryIndex: Integer;
+    FExpHistory: TNavHistory;
     FExpNavigating: Boolean;
     FExpSortColumn: Integer;
     FExpSortAscending: Boolean;
     FExpPreviewSyncing: Boolean;
+    FExpIconCache: TStringList;
+    FExpFolderIconIndex: Integer;
 
     // Tab Styling & Highlighting State & Helpers
     FTabStyle: Integer;
@@ -776,10 +791,14 @@ type
     procedure MainMenuBarDrawItem(Sender: TObject; ACanvas: TCanvas; ARect: TRect; AState: TOwnerDrawState);
 
     procedure EnsureExplorerSystemImageList;
+    procedure EnsureExplorerInitialized;
+    procedure RefreshExplorerView(const ASelectName: string = '');
+    function GetExplorerIconIndex(const APath: string; AIsFolder: Boolean): Integer;
     procedure NavigateExplorerTo(const APath: string; AddToHistory: Boolean = True);
     procedure UpdateExplorerNavButtons;
-    procedure PreviewExplorerFile(const APath: string);
+    procedure PreviewExplorerFile(const APath: string; AAutoTriggered: Boolean = False);
     function GetExplorerSelectedPath: string;
+    function GetExplorerSelectedItemPath: string;
     function GetUserDesktopPath: string;
     function GetUserSpecialPath(const AFoId: string): string;
 
@@ -792,6 +811,7 @@ type
     FLastClipboardSeq: DWORD;
     FMemoryIdCounter: Integer;
     FNotesModified: Boolean;
+    FNotesDirtyTick: QWord;
     FPendingOpenFiles: TStringList;
 
     {$IFDEF WINDOWS}
@@ -810,11 +830,13 @@ type
     function GetNotesPath: string;
     procedure LoadQuickNotes;
     procedure SaveQuickNotes;
+    procedure FlushQuickNotesIfDirty(AForce: Boolean);
     function CountLines(const S: string): Integer;
     function MakeSnippet(const S: string): string;
     procedure ProcessPendingOpenFiles(Data: PtrInt);
   public
-    procedure AutoFitListViewColumns(ALV: TWinControl; AColumns: TListColumns; MaxColWidth: Integer = 450);
+    procedure AutoFitListViewColumns(ALV: TWinControl; AColumns: TListColumns;
+      MaxColWidth: Integer = 450; ADeferRedraw: Boolean = False);
     procedure OpenFileInNotepad(const AFileName: string);
   end;
 
@@ -829,7 +851,7 @@ uses
   {$IFDEF WINDOWS}
   Windows, ShellAPI, ShlObj, CommCtrl,
   {$ENDIF}
-  LResources, DateUtils, Math, PreviewForm, lazsynedittext, AceCore, SynEditKeyCmds;
+  LResources, DateUtils, Math, PreviewForm, lazsynedittext, SynEditKeyCmds;
 
 const
   FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
@@ -951,8 +973,8 @@ begin
   begin
     try
       TrayIcon1.Icon.LoadFromFile(IcoPath);
-      Application.Icon.LoadFromFile(IcoPath);
-      Self.Icon.LoadFromFile(IcoPath);
+      Application.Icon.Assign(TrayIcon1.Icon);
+      Self.Icon.Assign(TrayIcon1.Icon);
     except
       // Continue to fallbacks if file fails to load
     end;
@@ -1072,7 +1094,7 @@ begin
       else
         FCustomFontColor := clNone;
 
-      // Explorer Options
+      // Explorer Options (actual folder load is deferred until Explorer tab is shown)
       FExpDefaultFolder := Ini.ReadString('Explorer', 'DefaultFolder', '');
       if (FExpDefaultFolder = '') or (not DirectoryExists(FExpDefaultFolder)) then
         FExpDefaultFolder := GetUserDesktopPath;
@@ -1082,7 +1104,7 @@ begin
         FExpSortColumn := EXP_COL_TYPE;
       FExpSortAscending := Ini.ReadBool('Explorer', 'SortAscending', True);
       UpdateExplorerSortIndicators;
-      NavigateExplorerTo(FExpDefaultFolder);
+      edtExpPath.Text := FExpDefaultFolder;
 
       // Recent Files (most recent first)
       FRecentFiles.Clear;
@@ -1098,6 +1120,7 @@ begin
       FMemoryLimit := Ini.ReadInteger('Memory', 'ManagerLimit', 5);
       cmbMemoryLimit.ItemIndex := GetMemoryIndexFromCapacity(FMemoryLimit);
       FMemoryLimit := GetMemoryCapacityFromIndex(cmbMemoryLimit.ItemIndex);
+      tmrClipboard.Enabled := (FMemoryLimit > 0);
 
     finally
       Ini.Free;
@@ -1116,10 +1139,11 @@ begin
       SynEdit1.ScrollBars := ssBoth;
     end;
 
-    // Apply Tray & Theme
+    // Apply Tray & Theme (once at startup)
     EnsureTrayIconLoaded;
     TrayIcon1.Visible := cbRunInTray.Checked;
     ApplyTheme(UserPrefersDark);
+    FStartupThemeApplied := True;
     UpdateTabHighlight;
     UpdateTabOptionsMenu;
     UpdateMemoryStatusUI;
@@ -1204,6 +1228,8 @@ function ListViewHeaderSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lPar
   uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
 function StatusBarGripSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
   uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
+function SafeSetWindowTheme(hwnd: HWND; pszSubAppName: LPCWSTR; pszSubIdList: LPCWSTR): HRESULT; forward;
+procedure SafeApplyUxThemeDarkMode(hwnd: HWND; ADark: Boolean); forward;
 {$ENDIF}
 
 procedure TfrmMain.FormCreate(Sender: TObject);
@@ -1213,9 +1239,6 @@ begin
   FPendingOpenFiles := TStringList.Create;
   {$IFDEF WINDOWS}
   WM_ACEUTILS_RESTORE := RegisterWindowMessage('AceUtils_Restore_SingleInstance');
-  SetProp(Handle, PChar(ACE_WINDOW_PROP), 1);
-  EnableWindowMessagesForElevation(Handle);
-  SetWindowSubclass(Handle, @MainFormSubclassProc, SUBCLASS_ID_MAINFORM, DWORD_PTR(Self));
   {$ENDIF}
   FStopSearch := False;
   FSearching := False;
@@ -1228,28 +1251,21 @@ begin
   FContextSortAscending := True;
   FCustomFontColor := clNone;
   FWrapPlugin := nil;
+  FCachedCharCount := 0;
+  FDefaultOpenFilter := OpenDialog1.Filter;
+  FStartupThemeApplied := False;
+  FContextMenuScanned := False;
+  FAboutLoaded := False;
+  FExplorerInitialized := False;
+  FExpNeedsSort := False;
+  FThemedLVResults := 0;
+  FThemedLVExplorer := 0;
+  FThemedLVMemory := 0;
+  FThemedLVContext := 0;
+  FThemedTVSearch := 0;
+  FThemedTVExplorer := 0;
 
-  // Setup Highlighters
-  FHighlighterPas := TSynPasSyn.Create(Self);
-  FHighlighterPython := TSynPythonSyn.Create(Self);
-  FHighlighterXML := TSynXMLSyn.Create(Self);
-  FHighlighterHTML := TSynHTMLSyn.Create(Self);
-  FHighlighterPHP := TSynPHPSyn.Create(Self);
-  FHighlighterCSS := TSynCssSyn.Create(Self);
-  FHighlighterJS := TSynJScriptSyn.Create(Self);
-  FHighlighterCpp := TSynCppSyn.Create(Self);
-  FHighlighterJava := TSynJavaSyn.Create(Self);
-  FHighlighterSQL := TSynSQLSyn.Create(Self);
-  FHighlighterBat := TSynBatSyn.Create(Self);
-  FHighlighterIni := TSynIniSyn.Create(Self);
-  FHighlighterDiff := TSynDiffSyn.Create(Self);
-  FHighlighterSh := TSynUNIXShellScriptSyn.Create(Self);
-  FHighlighterPerl := TSynPerlSyn.Create(Self);
-  FHighlighterVB := TSynVBSyn.Create(Self);
-  FHighlighterTeX := TSynTeXSyn.Create(Self);
-  FHighlighterLFM := TSynLFMSyn.Create(Self);
-  FHighlighterPo := TSynPoSyn.Create(Self);
-  FHighlighterMarkdown := TSynMarkdownSyn.Create(Self);
+  // Highlighters are instantiated lazily on demand (fast startup)
 
   cmbSyntax.ItemIndex := 0;
   SynEdit1.Highlighter := nil;
@@ -1282,10 +1298,6 @@ begin
   for i := 0 to StatusBar1.Panels.Count - 1 do
     StatusBar1.Panels[i].Style := psOwnerDraw;
   StatusBar1.OnDrawPanel := @StatusBar1DrawPanel;
-  {$IFDEF WINDOWS}
-  // SysStatus32 paints its size grip with light theme colors; repaint it in dark mode
-  SetWindowSubclass(StatusBar1.Handle, @StatusBarGripSubclassProc, SUBCLASS_ID_STATUSBAR, DWORD_PTR(Self));
-  {$ENDIF}
   FormResize(Self);
   StatusBar1.Panels[0].Text := ' Ready. Enter pattern or select folder to search.';
   StatusBar1.Panels[1].Text := 'Files: 0';
@@ -1332,14 +1344,19 @@ begin
   FMemoryLimit := 5;
   FMemoryIdCounter := 0;
   FNotesModified := False;
+  FNotesDirtyTick := 0;
   {$IFDEF WINDOWS}
   FLastClipboardSeq := 0;
   {$ENDIF}
-  tmrClipboard.Enabled := True;
+  tmrClipboard.Enabled := False;
 
   // Initialize The Real Explorer state
-  FExpHistory := TStringList.Create;
-  FExpHistoryIndex := -1;
+  FExpHistory := TNavHistory.Create(MAX_NAV_HISTORY);
+  FExpIconCache := TStringList.Create;
+  FExpIconCache.Sorted := True;
+  FExpIconCache.Duplicates := dupIgnore;
+  FExpIconCache.CaseSensitive := False;
+  FExpFolderIconIndex := -1;
   FExpNavigating := False;
   // Sorted from the very first listing (overridden by the saved preference in LoadAllOptions)
   FExpSortColumn := EXP_COL_TYPE;
@@ -1390,19 +1407,29 @@ begin
   btnStop.ShowHint := True;
   btnFindDialog.ShowHint := True;
 
-  LoadAboutContent;
+  // About tab content is loaded lazily on first visit to tabAbout
   UpdateKeyboardAndTimerStatus;
 
-  // Load and apply all saved settings
+  // Load and apply all saved settings before allocating Win32 window handles
   LoadAllOptions;
 
-  // Synchronize initial clipboard fragment if active
+  // Now attach Win32 single-instance IPC property, subclasses, and titlebar theme
+  {$IFDEF WINDOWS}
+  SetProp(Handle, PChar(ACE_WINDOW_PROP), 1);
+  EnableWindowMessagesForElevation(Handle);
+  SetWindowSubclass(Handle, @MainFormSubclassProc, SUBCLASS_ID_MAINFORM, DWORD_PTR(Self));
+  SetWindowSubclass(StatusBar1.Handle, @StatusBarGripSubclassProc, SUBCLASS_ID_STATUSBAR, DWORD_PTR(Self));
+  SetWindowsTitleBarDark(Self, FDarkMode);
+  SafeApplyUxThemeDarkMode(Handle, FDarkMode);
+  {$ENDIF}
+
+  // Seed initial clipboard fragment non-blockingly if active
   if FMemoryLimit > 0 then
   begin
-    CheckAndCollectClipboard;
     {$IFDEF WINDOWS}
     FLastClipboardSeq := GetClipboardSequenceNumber;
     {$ENDIF}
+    CheckAndCollectClipboard;
   end;
 
   UpdateSaveButtonState;
@@ -1411,7 +1438,10 @@ end;
 procedure TfrmMain.FormShow(Sender: TObject);
 var
   CleanArg: string;
+  HandledCli: Boolean;
 begin
+  HandledCli := False;
+
   // Check command-line arguments
   if ParamCount >= 1 then
   begin
@@ -1437,11 +1467,14 @@ begin
       if FileExists(CleanArg) then
       begin
         OpenFileInNotepad(CleanArg);
+        HandledCli := True;
       end
       else if DirectoryExists(CleanArg) then
       begin
+        FExplorerInitialized := True;
         NavigateExplorerTo(CleanArg, True);
         ActivateTab(tabExplorer);
+        HandledCli := True;
       end;
     end;
   end;
@@ -1449,26 +1482,95 @@ begin
   // Check file association prompt from INI
   CheckAndPromptFileAssociation;
 
-  {$IFDEF WINDOWS}
-  EnsureExplorerSystemImageList;
-  ScanContextMenuEntries;
-  AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns);
-  AutoFitListViewColumns(lvResults, lvResults.Columns, 380);
-  {$ENDIF}
+  // Initialize only the active tab on startup (Context Menu, About, and Explorer
+  // tabs load lazily on first visit, cutting cold-start time dramatically)
+  if PageControl1.ActivePage = tabExplorer then
+  begin
+    if not HandledCli then
+      EnsureExplorerInitialized;
+    {$IFDEF WINDOWS}
+    RefreshTreeViewTheme(ShellTreeViewExplorer);
+    RefreshListViewTheme(ShellListViewExplorer, SUBCLASS_ID_SHELLEXPLORER);
+    {$ENDIF}
+    Application.QueueAsyncCall(@DeferredExplorerSort, 0);
+  end
+  else if PageControl1.ActivePage = tabSearch then
+  begin
+    {$IFDEF WINDOWS}
+    RefreshTreeViewTheme(ShellTreeView1);
+    RefreshListViewTheme(lvResults, SUBCLASS_ID_LVRESULTS);
+    {$ENDIF}
+  end
+  else if PageControl1.ActivePage = tabContextMenu then
+  begin
+    {$IFDEF WINDOWS}
+    RefreshListViewTheme(lvContextMenu, SUBCLASS_ID_LVCONTEXT);
+    if not FContextMenuScanned then
+      ScanContextMenuEntries;
+    {$ENDIF}
+  end
+  else if PageControl1.ActivePage = tabMemory then
+  begin
+    {$IFDEF WINDOWS}
+    RefreshListViewTheme(lvMemory, SUBCLASS_ID_LVMEMORY);
+    {$ENDIF}
+  end
+  else if PageControl1.ActivePage = tabAbout then
+  begin
+    if not FAboutLoaded then
+      LoadAboutContent;
+  end;
 
-  ApplyTheme(FDarkMode);
-  // Handles of the visible tab are created after OnShow; sort once they exist
-  Application.QueueAsyncCall(@DeferredExplorerSort, 0);
+  // Ensure menu bar, page control & status bar dark theme are applied now that handles exist
+  ApplyMainMenuTheme(FDarkMode);
+  {$IFDEF WINDOWS}
+  if PageControl1.HandleAllocated then
+  begin
+    if FDarkMode then
+      SafeSetWindowTheme(PageControl1.Handle, 'DarkMode_Explorer', nil)
+    else
+      SafeSetWindowTheme(PageControl1.Handle, nil, nil);
+  end;
+  if StatusBar1.HandleAllocated then
+  begin
+    if FDarkMode then
+      SafeSetWindowTheme(StatusBar1.Handle, ' ', ' ')
+    else
+      SafeSetWindowTheme(StatusBar1.Handle, nil, nil);
+  end;
+  {$ENDIF}
 end;
 
 procedure TfrmMain.DeferredExplorerSort(Data: PtrInt);
 begin
-  SortExplorerList;
-  AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns);
+  if not FExplorerInitialized then Exit;
+  if FExpNeedsSort then
+  begin
+    {$IFDEF WINDOWS}
+    if ShellListViewExplorer.HandleAllocated then
+      SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(False), 0);
+    {$ENDIF}
+    try
+      EnsureExplorerSystemImageList;
+      SortExplorerList;
+      AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns, 450, True);
+      FExpNeedsSort := False;
+    finally
+      {$IFDEF WINDOWS}
+      if ShellListViewExplorer.HandleAllocated then
+      begin
+        SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(True), 0);
+        RedrawWindow(ShellListViewExplorer.Handle, nil, 0,
+          RDW_ERASE or RDW_FRAME or RDW_INVALIDATE or RDW_ALLCHILDREN);
+      end;
+      {$ENDIF}
+    end;
+  end;
 end;
 
 procedure TfrmMain.FormDestroy(Sender: TObject);
 begin
+  FlushQuickNotesIfDirty(True);
   {$IFDEF WINDOWS}
   if HandleAllocated then
   begin
@@ -1488,6 +1590,7 @@ begin
   {$ENDIF}
   FreeAndNil(FPendingOpenFiles);
   FreeAndNil(FExpHistory);
+  FreeAndNil(FExpIconCache);
   SafelyFreeWrapPlugin(FWrapPlugin, SynEdit1);
   SaveAllOptions;
   FreeAndNil(FRecentFiles);
@@ -2311,6 +2414,28 @@ begin
       Exit;
     end;
 
+    // Support mouse Back/Forward thumb buttons (WM_APPCOMMAND) in The Real Explorer
+    if uMsg = $0319 {WM_APPCOMMAND} then
+    begin
+      if (frm.PageControl1 <> nil) and (frm.PageControl1.ActivePage = frm.tabExplorer) then
+      begin
+        case (HiWord(DWORD(lParam)) and $0FFF) of
+          1 {APPCOMMAND_BROWSER_BACKWARD}:
+            begin
+              frm.btnExpBackClick(nil);
+              Result := 1;
+              Exit;
+            end;
+          2 {APPCOMMAND_BROWSER_FORWARD}:
+            begin
+              frm.btnExpForwardClick(nil);
+              Result := 1;
+              Exit;
+            end;
+        end;
+      end;
+    end;
+
     if uMsg = WM_COPYDATA then
     begin
       PCDS := PCopyDataStruct(Pointer(lParam));
@@ -2729,10 +2854,28 @@ procedure TfrmMain.ApplyTheme(ADark: Boolean);
 var
   BgColor, PanelColor, EditBg, TextColor, GutterBg, HeaderBg: TColor;
   i: Integer;
+  LockRedraw: Boolean;
 begin
   FDarkMode := ADark;
 
-  if ADark then
+  // Reset cached themed handles so every control updates cleanly on mode toggle
+  FThemedLVResults := 0;
+  FThemedLVExplorer := 0;
+  FThemedLVMemory := 0;
+  FThemedLVContext := 0;
+  FThemedTVSearch := 0;
+  FThemedTVExplorer := 0;
+
+  LockRedraw := False;
+  {$IFDEF WINDOWS}
+  if Visible and HandleAllocated then
+  begin
+    LockRedraw := True;
+    SendMessage(Handle, WM_SETREDRAW, WPARAM(False), 0);
+  end;
+  {$ENDIF}
+  try
+    if ADark then
   begin
     // Modern Dark Charcoal / Slate Palette
     BgColor := $001A1816;
@@ -2757,11 +2900,13 @@ begin
     btnToggleDarkMode.Caption := '☀️ Dark Mode: OFF';
   end;
 
-  // Window Title Bar & UxTheme Dark Mode
-  SetWindowsTitleBarDark(Self, ADark);
+  // Window Title Bar & UxTheme Dark Mode (skip handle creation before LoadAllOptions completes)
   {$IFDEF WINDOWS}
   if HandleAllocated then
+  begin
+    SetWindowsTitleBarDark(Self, ADark);
     SafeApplyUxThemeDarkMode(Handle, ADark);
+  end;
   {$ENDIF}
 
   // Form & Panels
@@ -3101,11 +3246,11 @@ begin
   RefreshTreeViewTheme(ShellTreeView1);
   RefreshTreeViewTheme(ShellTreeViewExplorer);
 
-  if ShellListViewExplorer.HandleAllocated and (ShellListViewExplorer.Items.Count > 0) then
+  // Only re-populate Explorer on an interactive Dark/Light switch, not during startup
+  if FStartupThemeApplied and FExplorerInitialized and ShellListViewExplorer.HandleAllocated and
+     (ShellListViewExplorer.Items.Count > 0) then
   begin
-    ShellListViewExplorer.UpdateView;
-    SortExplorerList;
-    EnsureExplorerSystemImageList;
+    RefreshExplorerView;
   end;
 
   if cmbSyntax.HandleAllocated then
@@ -3138,8 +3283,18 @@ begin
   ApplyHighlighterTheme(ADark);
   ApplyMainMenuTheme(ADark);
 
-  if Assigned(frmPreview) then
+  if Assigned(frmPreview) and frmPreview.Visible then
     frmPreview.ApplyTheme(ADark);
+  finally
+    {$IFDEF WINDOWS}
+    if LockRedraw and HandleAllocated then
+    begin
+      SendMessage(Handle, WM_SETREDRAW, WPARAM(True), 0);
+      RedrawWindow(Handle, nil, 0,
+        RDW_ERASE or RDW_FRAME or RDW_INVALIDATE or RDW_ALLCHILDREN);
+    end;
+    {$ENDIF}
+  end;
 end;
 
 procedure TfrmMain.ApplyMainMenuTheme(ADark: Boolean);
@@ -3239,7 +3394,7 @@ begin
     Result := ConvertEncodingToUTF8(Clean, Enc, Dummy);
 end;
 
-procedure TfrmMain.ApplyHighlighterTheme(ADark: Boolean);
+procedure TfrmMain.ApplySingleHighlighterTheme(AIndex: Integer; ADark: Boolean);
 var
   CommentCol, KeyCol, StringCol, NumberCol, SymbolCol, BracketCol, TagCol, AttrCol, ValCol: TColor;
   DiffAddCol, DiffDelCol, DiffModCol: TColor;
@@ -3250,274 +3405,328 @@ var
   begin
     if AHL = nil then Exit;
     for i := 0 to AHL.AttrCount - 1 do
-    begin
       AHL.Attribute[i].Background := clNone;
-    end;
   end;
 
 begin
   if ADark then
   begin
-    CommentCol := $0068AA68;  // Soft Sage Green
-    KeyCol     := $00569CD6;  // Bright Cyan / Sky Blue
-    StringCol  := $009CDCFE;  // Light Sky Blue / Cyan
-    NumberCol  := $0070DF90;  // Emerald Green
-    SymbolCol  := $00D4D4D4;  // Crisp Silver
-    BracketCol := $0050D0FF;  // Golden Yellow
-    TagCol     := $004EC9B0;  // Teal / Cyan
-    AttrCol    := $009CDCFE;  // Sky blue
-    ValCol     := $00CE9178;  // Warm peach
-    DiffAddCol := $0070DF90;  // Emerald Green
-    DiffDelCol := $007070FF;  // Coral Red
-    DiffModCol := $0050D0FF;  // Golden Amber
+    CommentCol := $0068AA68;
+    KeyCol     := $00569CD6;
+    StringCol  := $009CDCFE;
+    NumberCol  := $0070DF90;
+    SymbolCol  := $00D4D4D4;
+    BracketCol := $0050D0FF;
+    TagCol     := $004EC9B0;
+    AttrCol    := $009CDCFE;
+    ValCol     := $00CE9178;
+    DiffAddCol := $0070DF90;
+    DiffDelCol := $007070FF;
+    DiffModCol := $0050D0FF;
   end
   else
   begin
-    CommentCol := $00008000;  // Forest Green
-    KeyCol     := $00B00000;  // Royal Blue / Navy
-    StringCol  := $00007700;  // Clean Dark Green
-    NumberCol  := $000060C0;  // Amber / Dark Orange
-    SymbolCol  := $00202020;  // Dark Charcoal
-    BracketCol := $00800080;  // Vivid Purple
-    TagCol     := $00800000;  // Navy
-    AttrCol    := $00804000;  // Dark cyan
-    ValCol     := $00007700;  // Dark green
-    DiffAddCol := $00007700;  // Forest Green
-    DiffDelCol := $000000C0;  // Deep Red
-    DiffModCol := $000060C0;  // Dark Amber
+    CommentCol := $00008000;
+    KeyCol     := $00B00000;
+    StringCol  := $00007700;
+    NumberCol  := $000060C0;
+    SymbolCol  := $00202020;
+    BracketCol := $00800080;
+    TagCol     := $00800000;
+    AttrCol    := $00804000;
+    ValCol     := $00007700;
+    DiffAddCol := $00007700;
+    DiffDelCol := $000000C0;
+    DiffModCol := $000060C0;
   end;
 
-  // Clear any default opaque backgrounds across all highlighters
-  ResetHighlighterBackgrounds(FHighlighterPas);
-  ResetHighlighterBackgrounds(FHighlighterPython);
-  ResetHighlighterBackgrounds(FHighlighterJS);
-  ResetHighlighterBackgrounds(FHighlighterHTML);
-  ResetHighlighterBackgrounds(FHighlighterXML);
-  ResetHighlighterBackgrounds(FHighlighterCSS);
-  ResetHighlighterBackgrounds(FHighlighterPHP);
-  ResetHighlighterBackgrounds(FHighlighterCpp);
-  ResetHighlighterBackgrounds(FHighlighterJava);
-  ResetHighlighterBackgrounds(FHighlighterSQL);
-  ResetHighlighterBackgrounds(FHighlighterBat);
-  ResetHighlighterBackgrounds(FHighlighterIni);
-  ResetHighlighterBackgrounds(FHighlighterSh);
-  ResetHighlighterBackgrounds(FHighlighterPerl);
-  ResetHighlighterBackgrounds(FHighlighterVB);
-  ResetHighlighterBackgrounds(FHighlighterDiff);
-  ResetHighlighterBackgrounds(FHighlighterTeX);
-  ResetHighlighterBackgrounds(FHighlighterLFM);
-  ResetHighlighterBackgrounds(FHighlighterPo);
-  ResetHighlighterBackgrounds(FHighlighterMarkdown);
-
-  // 1. Pascal
-  FHighlighterPas.CommentAttri.Foreground := CommentCol;
-  FHighlighterPas.KeyAttri.Foreground := KeyCol;
-  FHighlighterPas.StringAttri.Foreground := StringCol;
-  FHighlighterPas.NumberAttri.Foreground := NumberCol;
-  FHighlighterPas.SymbolAttri.Foreground := SymbolCol;
-
-  // 2. Python
-  FHighlighterPython.CommentAttri.Foreground := CommentCol;
-  FHighlighterPython.KeyAttri.Foreground := KeyCol;
-  FHighlighterPython.NonKeyAttri.Foreground := TagCol;
-  FHighlighterPython.SystemAttri.Foreground := ValCol;
-  FHighlighterPython.StringAttri.Foreground := StringCol;
-  FHighlighterPython.DocStringAttri.Foreground := StringCol;
-  FHighlighterPython.NumberAttri.Foreground := NumberCol;
-  FHighlighterPython.HexAttri.Foreground := NumberCol;
-  FHighlighterPython.FloatAttri.Foreground := NumberCol;
-  FHighlighterPython.SymbolAttri.Foreground := SymbolCol;
-
-  // 3. JavaScript / JSON / TypeScript
-  FHighlighterJS.CommentAttri.Foreground := CommentCol;
-  FHighlighterJS.KeyAttri.Foreground := KeyCol;
-  FHighlighterJS.NonReservedKeyAttri.Foreground := TagCol;
-  FHighlighterJS.EventAttri.Foreground := ValCol;
-  FHighlighterJS.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterJS.StringAttri.Foreground := StringCol;
-  FHighlighterJS.NumberAttri.Foreground := NumberCol;
-  FHighlighterJS.SymbolAttri.Foreground := SymbolCol;
-  FHighlighterJS.BracketAttri.Foreground := BracketCol;
-
-  // 4. HTML
-  FHighlighterHTML.CommentAttri.Foreground := CommentCol;
-  FHighlighterHTML.KeyAttri.Foreground := TagCol;
-  FHighlighterHTML.UndefKeyAttri.Foreground := TagCol;
-  FHighlighterHTML.IdentifierAttri.Foreground := AttrCol;
-  FHighlighterHTML.ValueAttri.Foreground := ValCol;
-  FHighlighterHTML.TextAttri.Foreground := SymbolCol;
-  FHighlighterHTML.SymbolAttri.Foreground := SymbolCol;
-  FHighlighterHTML.AndAttri.Foreground := NumberCol;
-  FHighlighterHTML.DOCTYPEAttri.Foreground := KeyCol;
-  FHighlighterHTML.CDATAAttri.Foreground := ValCol;
-  FHighlighterHTML.ASPAttri.Foreground := ValCol;
-
-  // 5. XML / SVG
-  FHighlighterXML.CommentAttri.Foreground := CommentCol;
-  FHighlighterXML.ElementAttri.Foreground := TagCol;
-  FHighlighterXML.AttributeAttri.Foreground := AttrCol;
-  FHighlighterXML.AttributeValueAttri.Foreground := ValCol;
-  FHighlighterXML.NamespaceAttributeAttri.Foreground := AttrCol;
-  FHighlighterXML.NamespaceAttributeValueAttri.Foreground := ValCol;
-  FHighlighterXML.TextAttri.Foreground := SymbolCol;
-  FHighlighterXML.SymbolAttri.Foreground := SymbolCol;
-  FHighlighterXML.ProcessingInstructionAttri.Foreground := KeyCol;
-  FHighlighterXML.DocTypeAttri.Foreground := KeyCol;
-  FHighlighterXML.CDATAAttri.Foreground := ValCol;
-  FHighlighterXML.EntityRefAttri.Foreground := NumberCol;
-
-  // 6. CSS
-  FHighlighterCSS.CommentAttri.Foreground := CommentCol;
-  FHighlighterCSS.SelectorAttri.Foreground := TagCol;
-  FHighlighterCSS.KeyAttri.Foreground := KeyCol;
-  FHighlighterCSS.IdentifierAttri.Foreground := AttrCol;
-  FHighlighterCSS.MeasurementUnitAttri.Foreground := NumberCol;
-  FHighlighterCSS.StringAttri.Foreground := StringCol;
-  FHighlighterCSS.NumberAttri.Foreground := NumberCol;
-  FHighlighterCSS.SymbolAttri.Foreground := SymbolCol;
-
-  // 7. PHP
-  FHighlighterPHP.CommentAttri.Foreground := CommentCol;
-  FHighlighterPHP.KeyAttri.Foreground := KeyCol;
-  FHighlighterPHP.VariableAttri.Foreground := AttrCol;
-  FHighlighterPHP.IdentifierAttri.Foreground := TagCol;
-  FHighlighterPHP.StringAttri.Foreground := StringCol;
-  FHighlighterPHP.NumberAttri.Foreground := NumberCol;
-  FHighlighterPHP.SymbolAttri.Foreground := SymbolCol;
-
-  // 8. C / C++ / C#
-  FHighlighterCpp.CommentAttri.Foreground := CommentCol;
-  FHighlighterCpp.KeyAttri.Foreground := KeyCol;
-  FHighlighterCpp.StringAttri.Foreground := StringCol;
-  FHighlighterCpp.NumberAttri.Foreground := NumberCol;
-  FHighlighterCpp.DirecAttri.Foreground := TagCol;
-  FHighlighterCpp.SymbolAttri.Foreground := SymbolCol;
-
-  // 9. Java / Kotlin
-  FHighlighterJava.CommentAttri.Foreground := CommentCol;
-  FHighlighterJava.KeyAttri.Foreground := KeyCol;
-  FHighlighterJava.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterJava.StringAttri.Foreground := StringCol;
-  FHighlighterJava.NumberAttri.Foreground := NumberCol;
-  FHighlighterJava.SymbolAttri.Foreground := SymbolCol;
-
-  // 10. SQL
-  FHighlighterSQL.CommentAttri.Foreground := CommentCol;
-  FHighlighterSQL.KeyAttri.Foreground := KeyCol;
-  FHighlighterSQL.DataTypeAttri.Foreground := TagCol;
-  FHighlighterSQL.FunctionAttri.Foreground := TagCol;
-  FHighlighterSQL.TableNameAttri.Foreground := AttrCol;
-  FHighlighterSQL.VariableAttri.Foreground := AttrCol;
-  FHighlighterSQL.StringAttri.Foreground := StringCol;
-  FHighlighterSQL.NumberAttri.Foreground := NumberCol;
-  FHighlighterSQL.SymbolAttri.Foreground := SymbolCol;
-
-  // 11. Batch
-  FHighlighterBat.CommentAttri.Foreground := CommentCol;
-  FHighlighterBat.KeyAttri.Foreground := KeyCol;
-  FHighlighterBat.VariableAttri.Foreground := AttrCol;
-  FHighlighterBat.NumberAttri.Foreground := NumberCol;
-
-  // 12. INI / Config
-  FHighlighterIni.CommentAttri.Foreground := CommentCol;
-  FHighlighterIni.SectionAttri.Foreground := TagCol;
-  FHighlighterIni.KeyAttri.Foreground := AttrCol;
-  FHighlighterIni.StringAttri.Foreground := StringCol;
-  FHighlighterIni.NumberAttri.Foreground := NumberCol;
-  FHighlighterIni.SymbolAttri.Foreground := SymbolCol;
-
-  // 13. Unix Shell Script
-  FHighlighterSh.CommentAttri.Foreground := CommentCol;
-  FHighlighterSh.KeyAttri.Foreground := KeyCol;
-  FHighlighterSh.SecondKeyAttri.Foreground := KeyCol;
-  FHighlighterSh.VarAttri.Foreground := AttrCol;
-  FHighlighterSh.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterSh.StringAttri.Foreground := StringCol;
-  FHighlighterSh.NumberAttri.Foreground := NumberCol;
-  FHighlighterSh.SymbolAttri.Foreground := SymbolCol;
-
-  // 14. Perl
-  FHighlighterPerl.CommentAttri.Foreground := CommentCol;
-  FHighlighterPerl.KeyAttri.Foreground := KeyCol;
-  FHighlighterPerl.PragmaAttri.Foreground := TagCol;
-  FHighlighterPerl.VariableAttri.Foreground := AttrCol;
-  FHighlighterPerl.OperatorAttri.Foreground := SymbolCol;
-  FHighlighterPerl.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterPerl.StringAttri.Foreground := StringCol;
-  FHighlighterPerl.NumberAttri.Foreground := NumberCol;
-  FHighlighterPerl.SymbolAttri.Foreground := SymbolCol;
-
-  // 15. Visual Basic
-  FHighlighterVB.CommentAttri.Foreground := CommentCol;
-  FHighlighterVB.KeyAttri.Foreground := KeyCol;
-  FHighlighterVB.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterVB.StringAttri.Foreground := StringCol;
-  FHighlighterVB.NumberAttri.Foreground := NumberCol;
-  FHighlighterVB.SymbolAttri.Foreground := SymbolCol;
-
-  // 16. Diff / Patch
-  FHighlighterDiff.OrigFileAttri.Foreground := TagCol;
-  FHighlighterDiff.NewFileAttri.Foreground := TagCol;
-  FHighlighterDiff.ChunkMarkerAttri.Foreground := BracketCol;
-  FHighlighterDiff.ChunkNewAttri.Foreground := DiffAddCol;
-  FHighlighterDiff.ChunkOldAttri.Foreground := DiffDelCol;
-  FHighlighterDiff.ChunkMixedAttri.Foreground := DiffModCol;
-  FHighlighterDiff.LineAddedAttri.Foreground := DiffAddCol;
-  FHighlighterDiff.LineRemovedAttri.Foreground := DiffDelCol;
-  FHighlighterDiff.LineChangedAttri.Foreground := DiffModCol;
-  FHighlighterDiff.LineContextAttri.Foreground := SymbolCol;
-
-  // 17. TeX / LaTeX
-  FHighlighterTeX.CommentAttri.Foreground := CommentCol;
-  FHighlighterTeX.ControlSequenceAttri.Foreground := TagCol;
-  FHighlighterTeX.MathmodeAttri.Foreground := ValCol;
-  FHighlighterTeX.TextAttri.Foreground := SymbolCol;
-  FHighlighterTeX.BraceAttri.Foreground := BracketCol;
-  FHighlighterTeX.BracketAttri.Foreground := BracketCol;
-
-  // 18. LFM Form
-  FHighlighterLFM.CommentAttri.Foreground := CommentCol;
-  FHighlighterLFM.KeyAttri.Foreground := KeyCol;
-  FHighlighterLFM.IdentifierAttri.Foreground := TagCol;
-  FHighlighterLFM.StringAttri.Foreground := StringCol;
-  FHighlighterLFM.NumberAttri.Foreground := NumberCol;
-
-  // 19. PO Gettext
-  FHighlighterPo.CommentAttri.Foreground := CommentCol;
-  FHighlighterPo.KeyAttri.Foreground := KeyCol;
-  FHighlighterPo.TextAttri.Foreground := StringCol;
-
-  // 20. Markdown
-  FHighlighterMarkdown.HeaderAttri.Foreground := KeyCol;
-  FHighlighterMarkdown.HeaderAttri.Style := [fsBold];
-  FHighlighterMarkdown.CodeBlockAttri.Foreground := ValCol;
-  FHighlighterMarkdown.InlineCodeAttri.Foreground := ValCol;
-  FHighlighterMarkdown.BlockQuoteAttri.Foreground := SymbolCol;
-  FHighlighterMarkdown.BlockQuoteAttri.Style := [fsItalic];
-  FHighlighterMarkdown.ListAttri.Foreground := BracketCol;
-  FHighlighterMarkdown.ListAttri.Style := [fsBold];
-  if ADark then
-  begin
-    FHighlighterMarkdown.BoldAttri.Foreground := clWhite;
-    FHighlighterMarkdown.ItalicAttri.Foreground := StringCol;
-    FHighlighterMarkdown.LinkTextAttri.Foreground := TagCol;
-    FHighlighterMarkdown.LinkUrlAttri.Foreground := $00808080;
-  end
-  else
-  begin
-    FHighlighterMarkdown.BoldAttri.Foreground := clBlack;
-    FHighlighterMarkdown.ItalicAttri.Foreground := $00303030;
-    FHighlighterMarkdown.LinkTextAttri.Foreground := KeyCol;
-    FHighlighterMarkdown.LinkUrlAttri.Foreground := $00707070;
+  case AIndex of
+    1: if FHighlighterPas <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPas);
+      FHighlighterPas.CommentAttri.Foreground := CommentCol;
+      FHighlighterPas.KeyAttri.Foreground := KeyCol;
+      FHighlighterPas.StringAttri.Foreground := StringCol;
+      FHighlighterPas.NumberAttri.Foreground := NumberCol;
+      FHighlighterPas.SymbolAttri.Foreground := SymbolCol;
+    end;
+    2: if FHighlighterPython <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPython);
+      FHighlighterPython.CommentAttri.Foreground := CommentCol;
+      FHighlighterPython.KeyAttri.Foreground := KeyCol;
+      FHighlighterPython.NonKeyAttri.Foreground := TagCol;
+      FHighlighterPython.SystemAttri.Foreground := ValCol;
+      FHighlighterPython.StringAttri.Foreground := StringCol;
+      FHighlighterPython.DocStringAttri.Foreground := StringCol;
+      FHighlighterPython.NumberAttri.Foreground := NumberCol;
+      FHighlighterPython.HexAttri.Foreground := NumberCol;
+      FHighlighterPython.FloatAttri.Foreground := NumberCol;
+      FHighlighterPython.SymbolAttri.Foreground := SymbolCol;
+    end;
+    3: if FHighlighterJS <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterJS);
+      FHighlighterJS.CommentAttri.Foreground := CommentCol;
+      FHighlighterJS.KeyAttri.Foreground := KeyCol;
+      FHighlighterJS.NonReservedKeyAttri.Foreground := TagCol;
+      FHighlighterJS.EventAttri.Foreground := ValCol;
+      FHighlighterJS.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterJS.StringAttri.Foreground := StringCol;
+      FHighlighterJS.NumberAttri.Foreground := NumberCol;
+      FHighlighterJS.SymbolAttri.Foreground := SymbolCol;
+      FHighlighterJS.BracketAttri.Foreground := BracketCol;
+    end;
+    4: if FHighlighterHTML <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterHTML);
+      FHighlighterHTML.CommentAttri.Foreground := CommentCol;
+      FHighlighterHTML.KeyAttri.Foreground := TagCol;
+      FHighlighterHTML.UndefKeyAttri.Foreground := TagCol;
+      FHighlighterHTML.IdentifierAttri.Foreground := AttrCol;
+      FHighlighterHTML.ValueAttri.Foreground := ValCol;
+      FHighlighterHTML.TextAttri.Foreground := SymbolCol;
+      FHighlighterHTML.SymbolAttri.Foreground := SymbolCol;
+      FHighlighterHTML.AndAttri.Foreground := NumberCol;
+      FHighlighterHTML.DOCTYPEAttri.Foreground := KeyCol;
+      FHighlighterHTML.CDATAAttri.Foreground := ValCol;
+      FHighlighterHTML.ASPAttri.Foreground := ValCol;
+    end;
+    5: if FHighlighterXML <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterXML);
+      FHighlighterXML.CommentAttri.Foreground := CommentCol;
+      FHighlighterXML.ElementAttri.Foreground := TagCol;
+      FHighlighterXML.AttributeAttri.Foreground := AttrCol;
+      FHighlighterXML.AttributeValueAttri.Foreground := ValCol;
+      FHighlighterXML.NamespaceAttributeAttri.Foreground := AttrCol;
+      FHighlighterXML.NamespaceAttributeValueAttri.Foreground := ValCol;
+      FHighlighterXML.TextAttri.Foreground := SymbolCol;
+      FHighlighterXML.SymbolAttri.Foreground := SymbolCol;
+      FHighlighterXML.ProcessingInstructionAttri.Foreground := KeyCol;
+      FHighlighterXML.DocTypeAttri.Foreground := KeyCol;
+      FHighlighterXML.CDATAAttri.Foreground := ValCol;
+      FHighlighterXML.EntityRefAttri.Foreground := NumberCol;
+    end;
+    6: if FHighlighterCSS <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterCSS);
+      FHighlighterCSS.CommentAttri.Foreground := CommentCol;
+      FHighlighterCSS.SelectorAttri.Foreground := TagCol;
+      FHighlighterCSS.KeyAttri.Foreground := KeyCol;
+      FHighlighterCSS.IdentifierAttri.Foreground := AttrCol;
+      FHighlighterCSS.MeasurementUnitAttri.Foreground := NumberCol;
+      FHighlighterCSS.StringAttri.Foreground := StringCol;
+      FHighlighterCSS.NumberAttri.Foreground := NumberCol;
+      FHighlighterCSS.SymbolAttri.Foreground := SymbolCol;
+    end;
+    7: if FHighlighterPHP <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPHP);
+      FHighlighterPHP.CommentAttri.Foreground := CommentCol;
+      FHighlighterPHP.KeyAttri.Foreground := KeyCol;
+      FHighlighterPHP.VariableAttri.Foreground := AttrCol;
+      FHighlighterPHP.IdentifierAttri.Foreground := TagCol;
+      FHighlighterPHP.StringAttri.Foreground := StringCol;
+      FHighlighterPHP.NumberAttri.Foreground := NumberCol;
+      FHighlighterPHP.SymbolAttri.Foreground := SymbolCol;
+    end;
+    8: if FHighlighterCpp <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterCpp);
+      FHighlighterCpp.CommentAttri.Foreground := CommentCol;
+      FHighlighterCpp.KeyAttri.Foreground := KeyCol;
+      FHighlighterCpp.StringAttri.Foreground := StringCol;
+      FHighlighterCpp.NumberAttri.Foreground := NumberCol;
+      FHighlighterCpp.DirecAttri.Foreground := TagCol;
+      FHighlighterCpp.SymbolAttri.Foreground := SymbolCol;
+    end;
+    9: if FHighlighterJava <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterJava);
+      FHighlighterJava.CommentAttri.Foreground := CommentCol;
+      FHighlighterJava.KeyAttri.Foreground := KeyCol;
+      FHighlighterJava.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterJava.StringAttri.Foreground := StringCol;
+      FHighlighterJava.NumberAttri.Foreground := NumberCol;
+      FHighlighterJava.SymbolAttri.Foreground := SymbolCol;
+    end;
+    10: if FHighlighterSQL <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterSQL);
+      FHighlighterSQL.CommentAttri.Foreground := CommentCol;
+      FHighlighterSQL.KeyAttri.Foreground := KeyCol;
+      FHighlighterSQL.DataTypeAttri.Foreground := TagCol;
+      FHighlighterSQL.FunctionAttri.Foreground := TagCol;
+      FHighlighterSQL.TableNameAttri.Foreground := AttrCol;
+      FHighlighterSQL.VariableAttri.Foreground := AttrCol;
+      FHighlighterSQL.StringAttri.Foreground := StringCol;
+      FHighlighterSQL.NumberAttri.Foreground := NumberCol;
+      FHighlighterSQL.SymbolAttri.Foreground := SymbolCol;
+    end;
+    11: if FHighlighterBat <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterBat);
+      FHighlighterBat.CommentAttri.Foreground := CommentCol;
+      FHighlighterBat.KeyAttri.Foreground := KeyCol;
+      FHighlighterBat.VariableAttri.Foreground := AttrCol;
+      FHighlighterBat.NumberAttri.Foreground := NumberCol;
+    end;
+    12: if FHighlighterIni <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterIni);
+      FHighlighterIni.CommentAttri.Foreground := CommentCol;
+      FHighlighterIni.SectionAttri.Foreground := TagCol;
+      FHighlighterIni.KeyAttri.Foreground := AttrCol;
+      FHighlighterIni.StringAttri.Foreground := StringCol;
+      FHighlighterIni.NumberAttri.Foreground := NumberCol;
+      FHighlighterIni.SymbolAttri.Foreground := SymbolCol;
+    end;
+    13: if FHighlighterSh <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterSh);
+      FHighlighterSh.CommentAttri.Foreground := CommentCol;
+      FHighlighterSh.KeyAttri.Foreground := KeyCol;
+      FHighlighterSh.SecondKeyAttri.Foreground := KeyCol;
+      FHighlighterSh.VarAttri.Foreground := AttrCol;
+      FHighlighterSh.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterSh.StringAttri.Foreground := StringCol;
+      FHighlighterSh.NumberAttri.Foreground := NumberCol;
+      FHighlighterSh.SymbolAttri.Foreground := SymbolCol;
+    end;
+    14: if FHighlighterPerl <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPerl);
+      FHighlighterPerl.CommentAttri.Foreground := CommentCol;
+      FHighlighterPerl.KeyAttri.Foreground := KeyCol;
+      FHighlighterPerl.PragmaAttri.Foreground := TagCol;
+      FHighlighterPerl.VariableAttri.Foreground := AttrCol;
+      FHighlighterPerl.OperatorAttri.Foreground := SymbolCol;
+      FHighlighterPerl.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterPerl.StringAttri.Foreground := StringCol;
+      FHighlighterPerl.NumberAttri.Foreground := NumberCol;
+      FHighlighterPerl.SymbolAttri.Foreground := SymbolCol;
+    end;
+    15: if FHighlighterVB <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterVB);
+      FHighlighterVB.CommentAttri.Foreground := CommentCol;
+      FHighlighterVB.KeyAttri.Foreground := KeyCol;
+      FHighlighterVB.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterVB.StringAttri.Foreground := StringCol;
+      FHighlighterVB.NumberAttri.Foreground := NumberCol;
+      FHighlighterVB.SymbolAttri.Foreground := SymbolCol;
+    end;
+    16: if FHighlighterDiff <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterDiff);
+      FHighlighterDiff.OrigFileAttri.Foreground := TagCol;
+      FHighlighterDiff.NewFileAttri.Foreground := TagCol;
+      FHighlighterDiff.ChunkMarkerAttri.Foreground := BracketCol;
+      FHighlighterDiff.ChunkNewAttri.Foreground := DiffAddCol;
+      FHighlighterDiff.ChunkOldAttri.Foreground := DiffDelCol;
+      FHighlighterDiff.ChunkMixedAttri.Foreground := DiffModCol;
+      FHighlighterDiff.LineAddedAttri.Foreground := DiffAddCol;
+      FHighlighterDiff.LineRemovedAttri.Foreground := DiffDelCol;
+      FHighlighterDiff.LineChangedAttri.Foreground := DiffModCol;
+      FHighlighterDiff.LineContextAttri.Foreground := SymbolCol;
+    end;
+    17: if FHighlighterTeX <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterTeX);
+      FHighlighterTeX.CommentAttri.Foreground := CommentCol;
+      FHighlighterTeX.ControlSequenceAttri.Foreground := TagCol;
+      FHighlighterTeX.MathmodeAttri.Foreground := ValCol;
+      FHighlighterTeX.TextAttri.Foreground := SymbolCol;
+      FHighlighterTeX.BraceAttri.Foreground := BracketCol;
+      FHighlighterTeX.BracketAttri.Foreground := BracketCol;
+    end;
+    18: if FHighlighterLFM <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterLFM);
+      FHighlighterLFM.CommentAttri.Foreground := CommentCol;
+      FHighlighterLFM.KeyAttri.Foreground := KeyCol;
+      FHighlighterLFM.IdentifierAttri.Foreground := TagCol;
+      FHighlighterLFM.StringAttri.Foreground := StringCol;
+      FHighlighterLFM.NumberAttri.Foreground := NumberCol;
+    end;
+    19: if FHighlighterPo <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPo);
+      FHighlighterPo.CommentAttri.Foreground := CommentCol;
+      FHighlighterPo.KeyAttri.Foreground := KeyCol;
+      FHighlighterPo.TextAttri.Foreground := StringCol;
+    end;
+    20: if FHighlighterMarkdown <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterMarkdown);
+      FHighlighterMarkdown.HeaderAttri.Foreground := KeyCol;
+      FHighlighterMarkdown.HeaderAttri.Style := [fsBold];
+      FHighlighterMarkdown.CodeBlockAttri.Foreground := ValCol;
+      FHighlighterMarkdown.InlineCodeAttri.Foreground := ValCol;
+      FHighlighterMarkdown.BlockQuoteAttri.Foreground := SymbolCol;
+      FHighlighterMarkdown.BlockQuoteAttri.Style := [fsItalic];
+      FHighlighterMarkdown.ListAttri.Foreground := BracketCol;
+      FHighlighterMarkdown.ListAttri.Style := [fsBold];
+      if ADark then
+      begin
+        FHighlighterMarkdown.BoldAttri.Foreground := clWhite;
+        FHighlighterMarkdown.ItalicAttri.Foreground := StringCol;
+        FHighlighterMarkdown.LinkTextAttri.Foreground := TagCol;
+        FHighlighterMarkdown.LinkUrlAttri.Foreground := $00808080;
+      end
+      else
+      begin
+        FHighlighterMarkdown.BoldAttri.Foreground := clBlack;
+        FHighlighterMarkdown.ItalicAttri.Foreground := $00303030;
+        FHighlighterMarkdown.LinkTextAttri.Foreground := KeyCol;
+        FHighlighterMarkdown.LinkUrlAttri.Foreground := $00707070;
+      end;
+      FHighlighterMarkdown.BoldAttri.Style := [fsBold];
+      FHighlighterMarkdown.ItalicAttri.Style := [fsItalic];
+      FHighlighterMarkdown.LinkTextAttri.Style := [fsUnderline];
+      FHighlighterMarkdown.RuleAttri.Foreground := CommentCol;
+      FHighlighterMarkdown.TagAttri.Foreground := TagCol;
+      FHighlighterMarkdown.CommentAttri.Foreground := CommentCol;
+      FHighlighterMarkdown.CommentAttri.Style := [fsItalic];
+      FHighlighterMarkdown.TextAttri.Foreground := SymbolCol;
+    end;
   end;
-  FHighlighterMarkdown.BoldAttri.Style := [fsBold];
-  FHighlighterMarkdown.ItalicAttri.Style := [fsItalic];
-  FHighlighterMarkdown.LinkTextAttri.Style := [fsUnderline];
-  FHighlighterMarkdown.RuleAttri.Foreground := CommentCol;
-  FHighlighterMarkdown.TagAttri.Foreground := TagCol;
-  FHighlighterMarkdown.CommentAttri.Foreground := CommentCol;
-  FHighlighterMarkdown.CommentAttri.Style := [fsItalic];
-  FHighlighterMarkdown.TextAttri.Foreground := SymbolCol;
+end;
+
+function TfrmMain.GetOrCreateHighlighter(AIndex: Integer): TSynCustomHighlighter;
+begin
+  Result := nil;
+  case AIndex of
+    1: begin if FHighlighterPas = nil then begin FHighlighterPas := TSynPasSyn.Create(Self); ApplySingleHighlighterTheme(1, FDarkMode); end; Result := FHighlighterPas; end;
+    2: begin if FHighlighterPython = nil then begin FHighlighterPython := TSynPythonSyn.Create(Self); ApplySingleHighlighterTheme(2, FDarkMode); end; Result := FHighlighterPython; end;
+    3: begin if FHighlighterJS = nil then begin FHighlighterJS := TSynJScriptSyn.Create(Self); ApplySingleHighlighterTheme(3, FDarkMode); end; Result := FHighlighterJS; end;
+    4: begin if FHighlighterHTML = nil then begin FHighlighterHTML := TSynHTMLSyn.Create(Self); ApplySingleHighlighterTheme(4, FDarkMode); end; Result := FHighlighterHTML; end;
+    5: begin if FHighlighterXML = nil then begin FHighlighterXML := TSynXMLSyn.Create(Self); ApplySingleHighlighterTheme(5, FDarkMode); end; Result := FHighlighterXML; end;
+    6: begin if FHighlighterCSS = nil then begin FHighlighterCSS := TSynCssSyn.Create(Self); ApplySingleHighlighterTheme(6, FDarkMode); end; Result := FHighlighterCSS; end;
+    7: begin if FHighlighterPHP = nil then begin FHighlighterPHP := TSynPHPSyn.Create(Self); ApplySingleHighlighterTheme(7, FDarkMode); end; Result := FHighlighterPHP; end;
+    8: begin if FHighlighterCpp = nil then begin FHighlighterCpp := TSynCppSyn.Create(Self); ApplySingleHighlighterTheme(8, FDarkMode); end; Result := FHighlighterCpp; end;
+    9: begin if FHighlighterJava = nil then begin FHighlighterJava := TSynJavaSyn.Create(Self); ApplySingleHighlighterTheme(9, FDarkMode); end; Result := FHighlighterJava; end;
+    10: begin if FHighlighterSQL = nil then begin FHighlighterSQL := TSynSQLSyn.Create(Self); ApplySingleHighlighterTheme(10, FDarkMode); end; Result := FHighlighterSQL; end;
+    11: begin if FHighlighterBat = nil then begin FHighlighterBat := TSynBatSyn.Create(Self); ApplySingleHighlighterTheme(11, FDarkMode); end; Result := FHighlighterBat; end;
+    12: begin if FHighlighterIni = nil then begin FHighlighterIni := TSynIniSyn.Create(Self); ApplySingleHighlighterTheme(12, FDarkMode); end; Result := FHighlighterIni; end;
+    13: begin if FHighlighterSh = nil then begin FHighlighterSh := TSynUNIXShellScriptSyn.Create(Self); ApplySingleHighlighterTheme(13, FDarkMode); end; Result := FHighlighterSh; end;
+    14: begin if FHighlighterPerl = nil then begin FHighlighterPerl := TSynPerlSyn.Create(Self); ApplySingleHighlighterTheme(14, FDarkMode); end; Result := FHighlighterPerl; end;
+    15: begin if FHighlighterVB = nil then begin FHighlighterVB := TSynVBSyn.Create(Self); ApplySingleHighlighterTheme(15, FDarkMode); end; Result := FHighlighterVB; end;
+    16: begin if FHighlighterDiff = nil then begin FHighlighterDiff := TSynDiffSyn.Create(Self); ApplySingleHighlighterTheme(16, FDarkMode); end; Result := FHighlighterDiff; end;
+    17: begin if FHighlighterTeX = nil then begin FHighlighterTeX := TSynTeXSyn.Create(Self); ApplySingleHighlighterTheme(17, FDarkMode); end; Result := FHighlighterTeX; end;
+    18: begin if FHighlighterLFM = nil then begin FHighlighterLFM := TSynLFMSyn.Create(Self); ApplySingleHighlighterTheme(18, FDarkMode); end; Result := FHighlighterLFM; end;
+    19: begin if FHighlighterPo = nil then begin FHighlighterPo := TSynPoSyn.Create(Self); ApplySingleHighlighterTheme(19, FDarkMode); end; Result := FHighlighterPo; end;
+    20: begin if FHighlighterMarkdown = nil then begin FHighlighterMarkdown := TSynMarkdownSyn.Create(Self); ApplySingleHighlighterTheme(20, FDarkMode); end; Result := FHighlighterMarkdown; end;
+  end;
+end;
+
+procedure TfrmMain.ApplyHighlighterTheme(ADark: Boolean);
+var
+  i: Integer;
+begin
+  for i := 1 to 20 do
+    ApplySingleHighlighterTheme(i, ADark);
 end;
 
 procedure TfrmMain.btnToggleDarkModeClick(Sender: TObject);
@@ -3564,7 +3773,7 @@ procedure TfrmMain.btnDesktopClick(Sender: TObject);
 var
   DesktopDir: string;
 begin
-  DesktopDir := SysUtils.GetEnvironmentVariable('USERPROFILE') + '\Desktop';
+  DesktopDir := GetUserDesktopPath;
   if DirectoryExists(DesktopDir) then
   begin
     edtSearchPath.Text := DesktopDir;
@@ -3695,44 +3904,19 @@ begin
 end;
 
 function TfrmMain.IsImageFile(const APath: string): Boolean;
-var
-  Ext: string;
 begin
   if (APath = '') or DirectoryExists(APath) then Exit(False);
-  Ext := LowerCase(ExtractFileExt(APath));
-  Result := (Ext = '.png') or (Ext = '.jpg') or (Ext = '.jpeg') or (Ext = '.bmp') or
-            (Ext = '.ico') or (Ext = '.gif') or (Ext = '.jfif') or (Ext = '.tif') or
-            (Ext = '.tiff') or (Ext = '.xpm');
+  Result := IsKnownImageExtension(APath);
 end;
 
 function TfrmMain.IsTextFile(const APath: string): Boolean;
-var
-  Ext: string;
 begin
-  if (APath = '') or DirectoryExists(APath) then Exit(False);
-  Ext := LowerCase(ExtractFileExt(APath));
-  Result := (Ext = '.txt') or (Ext = '.md') or (Ext = '.markdown') or
-            (Ext = '.pas') or (Ext = '.pp') or (Ext = '.lpr') or (Ext = '.lfm') or (Ext = '.inc') or (Ext = '.dpr') or
-            (Ext = '.py') or (Ext = '.pyw') or
-            (Ext = '.html') or (Ext = '.htm') or (Ext = '.xhtml') or (Ext = '.xml') or (Ext = '.svg') or
-            (Ext = '.php') or (Ext = '.php3') or (Ext = '.php4') or (Ext = '.php5') or (Ext = '.phtml') or
-            (Ext = '.css') or (Ext = '.scss') or (Ext = '.less') or
-            (Ext = '.js') or (Ext = '.jsx') or (Ext = '.ts') or (Ext = '.tsx') or (Ext = '.json') or (Ext = '.mjs') or
-            (Ext = '.sql') or (Ext = '.bat') or (Ext = '.cmd') or (Ext = '.ps1') or
-            (Ext = '.ini') or (Ext = '.cfg') or (Ext = '.conf') or (Ext = '.inf') or (Ext = '.log') or
-            (Ext = '.csv') or (Ext = '.tsv') or (Ext = '.diff') or (Ext = '.patch') or
-            (Ext = '.c') or (Ext = '.cpp') or (Ext = '.cc') or (Ext = '.cxx') or
-            (Ext = '.h') or (Ext = '.hpp') or (Ext = '.hxx') or (Ext = '.cs') or
-            (Ext = '.java') or (Ext = '.go') or (Ext = '.rs') or
-            (Ext = '.sh') or (Ext = '.bash') or (Ext = '.zsh') or (Ext = '.env') or
-            (Ext = '.pl') or (Ext = '.pm') or (Ext = '.cgi') or
-            (Ext = '.vbs') or (Ext = '.vb') or (Ext = '.bas') or (Ext = '.vba') or
-            (Ext = '.yaml') or (Ext = '.yml') or (Ext = '.toml');
+  Result := IsFileLikelyText(APath);
 end;
 
 function TfrmMain.IsPreviewableFile(const APath: string): Boolean;
 begin
-  Result := IsImageFile(APath) or IsTextFile(APath) or IsPdfFile(APath);
+  Result := IsPreviewableFilePath(APath);
 end;
 
 procedure TfrmMain.TriggerFilePreview(Item: TListItem);
@@ -3753,7 +3937,7 @@ begin
   FullPath := IncludeTrailingPathDelimiter(Item.SubItems[0]) + Item.Caption;
   if not FileExists(FullPath) then Exit;
 
-  // STRICTLY only preview files it knows how to preview
+  // STRICTLY only preview files we can safely preview (never binaries)
   if not IsPreviewableFile(FullPath) then
     Exit;
 
@@ -3786,8 +3970,7 @@ begin
   begin
     frmPreview.ShowFile(FullPath, Item.Caption, SizeStr, DateStr, TypeStr, SizeBytes, FDarkMode);
     if not frmPreview.Visible then
-      frmPreview.Show;
-    frmPreview.BringToFront;
+      frmPreview.ShowNoActivate;
   end;
 end;
 
@@ -4012,7 +4195,6 @@ begin
   if Assigned(miCopyFileName) then miCopyFileName.Enabled := HasSelection;
   if Assigned(miCopyFilePath) then miCopyFilePath.Enabled := HasSelection;
   if Assigned(miCopyFullPath) then miCopyFullPath.Enabled := HasSelection;
-  if Assigned(miCopyPath) then miCopyPath.Enabled := HasSelection;
 end;
 
 procedure TfrmMain.miCopyFileNameClick(Sender: TObject);
@@ -4113,17 +4295,13 @@ begin
   end;
 end;
 
-procedure TfrmMain.miCopyPathClick(Sender: TObject);
-begin
-  miCopyFullPathClick(Sender);
-end;
-
 { ----------------------------------------------------------------------------
   Context Menu Management Implementation
   ---------------------------------------------------------------------------- }
 
 procedure TfrmMain.PageControl1Change(Sender: TObject);
 begin
+  FlushQuickNotesIfDirty(True);
   UpdateTabHighlight;
   UpdateSaveButtonState;
   if PageControl1.ActivePage = tabNotepad then
@@ -4139,30 +4317,38 @@ begin
     CheckAndCollectClipboard;
     UpdateMemoryStatusUI;
     UpdateMemoryButtonStates;
+  end
+  else if PageControl1.ActivePage = tabAbout then
+  begin
+    if not FAboutLoaded then
+      LoadAboutContent;
   end;
   {$IFDEF WINDOWS}
   if PageControl1.ActivePage = tabContextMenu then
   begin
     RefreshListViewTheme(lvContextMenu, SUBCLASS_ID_LVCONTEXT);
-    if lvContextMenu.Items.Count = 0 then
+    if not FContextMenuScanned then
       ScanContextMenuEntries;
   end
   else if PageControl1.ActivePage = tabExplorer then
   begin
+    EnsureExplorerInitialized;
     RefreshTreeViewTheme(ShellTreeViewExplorer);
     RefreshListViewTheme(ShellListViewExplorer, SUBCLASS_ID_SHELLEXPLORER);
-    EnsureExplorerSystemImageList;
-    // The list may have just been populated by its delayed first CreateHandle
-    SortExplorerList;
-    AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns);
+    if FExpNeedsSort then
+    begin
+      EnsureExplorerSystemImageList;
+      SortExplorerList;
+      AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns);
+      FExpNeedsSort := False;
+    end;
     if cbExpPreviewAlways.Checked and (ShellListViewExplorer.Selected <> nil) then
-      PreviewExplorerFile(GetExplorerSelectedPath);
+      PreviewExplorerFile(GetExplorerSelectedItemPath, True);
   end
   else if PageControl1.ActivePage = tabSearch then
   begin
     RefreshTreeViewTheme(ShellTreeView1);
     RefreshListViewTheme(lvResults, SUBCLASS_ID_LVRESULTS);
-    AutoFitListViewColumns(lvResults, lvResults.Columns, 380);
   end;
   {$ENDIF}
 end;
@@ -4198,23 +4384,44 @@ end;
 function TfrmMain.ValidateCommandTarget(const Cmd: string): Boolean;
 {$IFDEF WINDOWS}
 var
-  ExePath: string;
+  ExePath, Expanded: string;
+  WideIn: UnicodeString;
+  WideOut: array[0..MAX_PATH * 2] of WideChar;
+  Len: DWORD;
 begin
   ExePath := ExtractExecutableFromCommand(Cmd);
   if ExePath = '' then
     Exit(False);
 
+  // Expand Windows environment variables like %SystemRoot%, %ProgramFiles%, %LocalAppData%
+  if Pos('%', ExePath) > 0 then
+  begin
+    WideIn := UTF8Decode(ExePath);
+    Len := ExpandEnvironmentStringsW(PWideChar(WideIn), @WideOut[0], Length(WideOut));
+    if (Len > 0) and (Len < DWORD(Length(WideOut))) then
+    begin
+      Expanded := UTF8Encode(UnicodeString(PWideChar(@WideOut[0])));
+      if Expanded <> '' then
+        ExePath := Expanded;
+    end;
+  end;
+
   if FileExists(ExePath) or DirectoryExists(ExePath) then
+    Exit(True);
+
+  if (ExtractFileExt(ExePath) = '') and FileExists(ExePath + '.exe') then
     Exit(True);
 
   if ExtractFilePath(ExePath) = '' then
   begin
     if FileExists('C:\Windows\System32\' + ExePath) or
-       FileExists('C:\Windows\' + ExePath) then
+       FileExists('C:\Windows\System32\' + ExePath + '.exe') or
+       FileExists('C:\Windows\' + ExePath) or
+       FileExists('C:\Windows\' + ExePath + '.exe') then
       Exit(True);
   end;
 
-  Result := FileExists(ExePath);
+  Result := False;
 end;
 {$ELSE}
 begin
@@ -4386,6 +4593,7 @@ begin
 
   if FContextSortColumn >= 0 then
     lvContextMenu.AlphaSort;
+  FContextMenuScanned := True;
 end;
 {$ELSE}
 begin
@@ -4511,8 +4719,17 @@ procedure TfrmMain.RefreshListViewTheme(ALV: TCustomListView; ASubclassId: UINT_
 {$IFDEF WINDOWS}
 var
   hHdr: HWND;
+  CurHandle: PtrUInt;
 begin
   if (ALV = nil) or (not ALV.HandleAllocated) then Exit;
+  CurHandle := PtrUInt(ALV.Handle);
+  // Skip redundant SetWindowTheme / WM_THEMECHANGED / Repaint on tab switch if already themed
+  if ((ALV = lvResults) and (FThemedLVResults = CurHandle)) or
+     ((ALV = ShellListViewExplorer) and (FThemedLVExplorer = CurHandle)) or
+     ((ALV = lvMemory) and (FThemedLVMemory = CurHandle)) or
+     ((ALV = lvContextMenu) and (FThemedLVContext = CurHandle)) then
+    Exit;
+
   hHdr := ListView_GetHeader(ALV.Handle);
   SafeAllowDarkModeForWindow(ALV.Handle, FDarkMode);
   if hHdr <> 0 then
@@ -4549,8 +4766,11 @@ begin
   end;
 
   EnsureListViewHeaderSubclassed(ALV, ASubclassId);
+  if ALV = lvResults then FThemedLVResults := CurHandle
+  else if ALV = ShellListViewExplorer then FThemedLVExplorer := CurHandle
+  else if ALV = lvMemory then FThemedLVMemory := CurHandle
+  else if ALV = lvContextMenu then FThemedLVContext := CurHandle;
   ALV.Invalidate;
-  ALV.Repaint;
 end;
 {$ELSE}
 begin
@@ -4559,8 +4779,15 @@ end;
 
 procedure TfrmMain.RefreshTreeViewTheme(ATV: TCustomTreeView);
 {$IFDEF WINDOWS}
+var
+  CurHandle: PtrUInt;
 begin
   if (ATV = nil) or (not ATV.HandleAllocated) then Exit;
+  CurHandle := PtrUInt(ATV.Handle);
+  if ((ATV = ShellTreeView1) and (FThemedTVSearch = CurHandle)) or
+     ((ATV = ShellTreeViewExplorer) and (FThemedTVExplorer = CurHandle)) then
+    Exit;
+
   SafeAllowDarkModeForWindow(ATV.Handle, FDarkMode);
   if FDarkMode then
     SafeSetWindowTheme(ATV.Handle, 'DarkMode_Explorer', nil)
@@ -4571,8 +4798,9 @@ begin
     SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_FRAMECHANGED);
   Windows.SendMessage(ATV.Handle, $031A {WM_THEMECHANGED}, 0, 0);
 
+  if ATV = ShellTreeView1 then FThemedTVSearch := CurHandle
+  else if ATV = ShellTreeViewExplorer then FThemedTVExplorer := CurHandle;
   ATV.Invalidate;
-  ATV.Repaint;
 end;
 {$ELSE}
 begin
@@ -4726,7 +4954,7 @@ end;
 procedure TfrmMain.btnApplyRemapClick(Sender: TObject);
 {$IFDEF WINDOWS}
 var
-  SubKeyPath, NewLabel, NewCmd: string;
+  ScopeName, SubKeyPath, CmdKeyPath, NewLabel, NewCmd: string;
   Reg: TRegistry;
 begin
   if (lvContextMenu.Selected = nil) or (lvContextMenu.Selected.SubItems.Count < 5) then
@@ -4735,6 +4963,7 @@ begin
     Exit;
   end;
 
+  ScopeName := lvContextMenu.Selected.Caption;
   SubKeyPath := lvContextMenu.Selected.SubItems[4];
   NewLabel := Trim(edtEditVerbLabel.Text);
   NewCmd := Trim(edtEditVerbCmd.Text);
@@ -4745,17 +4974,22 @@ begin
     Exit;
   end;
 
+  if SameText(ScopeName, 'Applications') then
+    CmdKeyPath := SubKeyPath + '\shell\open\command'
+  else
+    CmdKeyPath := SubKeyPath + '\command';
+
   Reg := TRegistry.Create(KEY_WRITE);
   try
     Reg.RootKey := HKEY_CURRENT_USER;
-    if Reg.OpenKey(SubKeyPath, False) then
+    if (not SameText(ScopeName, 'Applications')) and Reg.OpenKey(SubKeyPath, False) then
     begin
       if NewLabel <> '' then
         Reg.WriteString('', NewLabel);
       Reg.CloseKey;
     end;
 
-    if Reg.OpenKey(SubKeyPath + '\command', True) then
+    if Reg.OpenKey(CmdKeyPath, True) then
     begin
       Reg.WriteString('', NewCmd);
       Reg.CloseKey;
@@ -4776,11 +5010,20 @@ end;
 {$ENDIF}
 
 procedure TfrmMain.btnBrowseRemapExeClick(Sender: TObject);
+var
+  OldTitle, OldFilter: string;
 begin
-  OpenDialog1.Title := 'Select Target Executable';
-  OpenDialog1.Filter := 'Executable Files (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|All Files (*.*)|*.*';
-  if OpenDialog1.Execute then
-    edtEditVerbCmd.Text := '"' + OpenDialog1.FileName + '" "%1"';
+  OldTitle := OpenDialog1.Title;
+  OldFilter := OpenDialog1.Filter;
+  try
+    OpenDialog1.Title := 'Select Target Executable';
+    OpenDialog1.Filter := 'Executable Files (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|All Files (*.*)|*.*';
+    if OpenDialog1.Execute then
+      edtEditVerbCmd.Text := '"' + OpenDialog1.FileName + '" "%1"';
+  finally
+    OpenDialog1.Title := OldTitle;
+    OpenDialog1.Filter := OldFilter;
+  end;
 end;
 
 procedure TfrmMain.btnTakeoverAssocClick(Sender: TObject);
@@ -4819,18 +5062,65 @@ end;
 
 procedure TfrmMain.DoSearch(const APath, APattern, AContent: string;
   ARecursive, ACaseSensitive, AIncludeFolders: Boolean);
+type
+  TPendingResult = record
+    FileName: string;
+    Folder: string;
+    Size: Int64;
+    Date: TDateTime;
+    ItemType: string;
+  end;
 var
   DirQueue: TStringList;
   PatternList: TStringList;
+  Pending: array of TPendingResult;
+  PendingCount: Integer;
   SR: TSearchRec;
-  CurrentDir, FullFilePath: string;
+  CurrentDir, FullFilePath, ContentQuery: string;
   QueueIndex: Integer;
   TickCount, LastTick: QWord;
   HasContentFilter: Boolean;
   IsFolder, NameMatches: Boolean;
   FilesScannedInDir: Integer;
+
+  procedure EnqueueResult(const AFileName, AFolder: string; ASize: Int64;
+    ADate: TDateTime; const AType: string);
+  begin
+    if PendingCount >= Length(Pending) then
+      SetLength(Pending, Max(64, Length(Pending) * 2));
+    Pending[PendingCount].FileName := AFileName;
+    Pending[PendingCount].Folder := AFolder;
+    Pending[PendingCount].Size := ASize;
+    Pending[PendingCount].Date := ADate;
+    Pending[PendingCount].ItemType := AType;
+    Inc(PendingCount);
+  end;
+
+  procedure FlushPending;
+  var
+    k: Integer;
+  begin
+    if PendingCount = 0 then Exit;
+    lvResults.Items.BeginUpdate;
+    try
+      for k := 0 to PendingCount - 1 do
+        AddResult(Pending[k].FileName, Pending[k].Folder, Pending[k].Size,
+          Pending[k].Date, Pending[k].ItemType);
+    finally
+      lvResults.Items.EndUpdate;
+    end;
+    PendingCount := 0;
+  end;
+
 begin
   HasContentFilter := (AContent <> '');
+  if HasContentFilter and (not ACaseSensitive) then
+    ContentQuery := LowerCase(AContent)
+  else
+    ContentQuery := AContent;
+
+  PendingCount := 0;
+  SetLength(Pending, 64);
   DirQueue := TStringList.Create;
   PatternList := TStringList.Create;
   try
@@ -4847,11 +5137,12 @@ begin
       Inc(QueueIndex);
       Inc(FDirCount);
 
-      // Periodically update UI and process cancellation
+      // Periodically flush batched results, update UI, and process cancellation
       TickCount := GetTickCount64;
-      if (TickCount - LastTick) >= 50 then
+      if (TickCount - LastTick) >= 60 then
       begin
         LastTick := TickCount;
+        FlushPending;
         SetActivity('Scanning: ' + CurrentDir + ' (' + IntToStr(FFileCount) + ' found)');
         SetCounts;
         Application.ProcessMessages;
@@ -4874,9 +5165,10 @@ begin
             if (FilesScannedInDir and 31 = 0) then
             begin
               TickCount := GetTickCount64;
-              if (TickCount - LastTick) >= 50 then
+              if (TickCount - LastTick) >= 60 then
               begin
                 LastTick := TickCount;
+                FlushPending;
                 SetActivity('Scanning: ' + CurrentDir + ' (' + IntToStr(FFileCount) + ' found)');
                 SetCounts;
                 Application.ProcessMessages;
@@ -4897,16 +5189,14 @@ begin
               begin
                 if MatchesSearchPatterns(SR.Name, PatternList, ACaseSensitive) then
                 begin
-                  AddResult(SR.Name, CurrentDir, 0, SafeFileDateToDateTime(SR.Time), 'Folder');
+                  EnqueueResult(SR.Name, CurrentDir, 0, SafeFileDateToDateTime(SR.Time), 'Folder');
                   Inc(FFileCount);
                 end;
               end;
 
               // Enqueue subfolders if recursive and NOT a reparse point (avoids junction infinite loops in Win11)
               if ARecursive and ((SR.Attr and FILE_ATTRIBUTE_REPARSE_POINT) = 0) then
-              begin
                 DirQueue.Add(CurrentDir + SR.Name);
-              end;
             end
             else
             begin
@@ -4916,16 +5206,15 @@ begin
               begin
                 if FStopSearch then Break;
                 FullFilePath := CurrentDir + SR.Name;
-                if (not HasContentFilter) or FileContainsText(FullFilePath, AContent, ACaseSensitive) then
+                if (not HasContentFilter) or FileContainsText(FullFilePath, ContentQuery, ACaseSensitive) then
                 begin
-                  AddResult(SR.Name, CurrentDir, SR.Size, SafeFileDateToDateTime(SR.Time), 'File');
+                  EnqueueResult(SR.Name, CurrentDir, SR.Size, SafeFileDateToDateTime(SR.Time), 'File');
                   Inc(FFileCount);
 
-                  // Keep UI responsive during frequent finds
-                  TickCount := GetTickCount64;
-                  if (TickCount - LastTick) >= 50 then
+                  if (PendingCount >= 200) or ((GetTickCount64 - LastTick) >= 60) then
                   begin
-                    LastTick := TickCount;
+                    LastTick := GetTickCount64;
+                    FlushPending;
                     SetActivity('Scanning: ' + CurrentDir + ' (' + IntToStr(FFileCount) + ' found)');
                     SetCounts;
                     Application.ProcessMessages;
@@ -4941,6 +5230,8 @@ begin
         end;
       end;
     end;
+
+    FlushPending;
   finally
     PatternList.Free;
     DirQueue.Free;
@@ -5021,42 +5312,73 @@ end;
 
 function TfrmMain.FileContainsText(const AFilePath, AText: string;
   ACaseSensitive: Boolean): Boolean;
+const
+  CHUNK_SIZE = 64 * 1024;
+  MAX_SCAN_BYTES = 30 * 1024 * 1024;
 var
   FS: TFileStream;
-  Buffer: string;
-  TargetText: string;
-  ReadBytes: Integer;
-  MaxRead: Integer;
+  Chunk, Window, Tail, TargetText: string;
+  BytesRead, OverlapLen, i: Integer;
+  TotalRead: Int64;
+  FirstChunk: Boolean;
 begin
   Result := False;
-  Buffer := '';
   if FStopSearch or (AText = '') then Exit(False);
+
+  // Skip known binary/media/archive files so content search stays fast
+  if IsKnownBinaryExtension(AFilePath) or IsKnownImageExtension(AFilePath) then
+    Exit(False);
+
+  if ACaseSensitive then
+    TargetText := AText
+  else
+    TargetText := LowerCase(AText);
+
+  OverlapLen := Length(TargetText) - 1;
+  if OverlapLen < 0 then OverlapLen := 0;
 
   try
     FS := TFileStream.Create(AFilePath, fmOpenRead or fmShareDenyNone);
     try
-      if FStopSearch then Exit(False);
+      if FS.Size <= 0 then Exit(False);
 
-      // Limit text search on files larger than 30MB for responsiveness
-      if FS.Size > 30 * 1024 * 1024 then
-        MaxRead := 30 * 1024 * 1024
-      else
-        MaxRead := FS.Size;
+      SetLength(Chunk, CHUNK_SIZE);
+      Tail := '';
+      TotalRead := 0;
+      FirstChunk := True;
 
-      if MaxRead <= 0 then Exit(False);
-
-      SetLength(Buffer, MaxRead);
-      ReadBytes := FS.Read(Buffer[1], MaxRead);
-      SetLength(Buffer, ReadBytes);
-
-      if FStopSearch then Exit(False);
-
-      if ACaseSensitive then
-        Result := (Pos(AText, Buffer) > 0)
-      else
+      while (TotalRead < MAX_SCAN_BYTES) and (not FStopSearch) do
       begin
-        TargetText := LowerCase(AText);
-        Result := (Pos(TargetText, LowerCase(Buffer)) > 0);
+        BytesRead := FS.Read(Chunk[1], CHUNK_SIZE);
+        if BytesRead <= 0 then Break;
+        Inc(TotalRead, BytesRead);
+
+        // Quick binary check on the first chunk: skip files containing NUL bytes
+        // (unless UTF-16 BOM is present)
+        if FirstChunk then
+        begin
+          FirstChunk := False;
+          if not ((BytesRead >= 2) and
+                  (((Byte(Chunk[1]) = $FF) and (Byte(Chunk[2]) = $FE)) or
+                   ((Byte(Chunk[1]) = $FE) and (Byte(Chunk[2]) = $FF)))) then
+          begin
+            for i := 1 to Min(BytesRead, 4096) do
+              if Chunk[i] = #0 then
+                Exit(False);
+          end;
+        end;
+
+        Window := Tail + Copy(Chunk, 1, BytesRead);
+        if not ACaseSensitive then
+          Window := LowerCase(Window);
+
+        if Pos(TargetText, Window) > 0 then
+          Exit(True);
+
+        if (OverlapLen > 0) and (Length(Window) >= OverlapLen) then
+          Tail := Copy(Window, Length(Window) - OverlapLen + 1, OverlapLen)
+        else
+          Tail := Window;
       end;
     finally
       FS.Free;
@@ -5070,16 +5392,53 @@ end;
   Notepad Tab Implementation
   ---------------------------------------------------------------------------- }
 
+procedure TfrmMain.RecalcNotepadCharCount;
+var
+  i, Total, EndLen: Integer;
+begin
+  Total := 0;
+  EndLen := Length(LineEnding);
+  for i := 0 to SynEdit1.Lines.Count - 1 do
+  begin
+    Inc(Total, Length(SynEdit1.Lines[i]));
+    if i > 0 then
+      Inc(Total, EndLen);
+  end;
+  FCachedCharCount := Total;
+end;
+
 procedure TfrmMain.OpenFileInNotepad(const AFileName: string);
+const
+  WARN_FILE_BYTES = 20 * 1024 * 1024;
 var
   FS: TFileStream;
   RawBytes, CleanStr: string;
 begin
+  if (AFileName = '') or (not FileExists(AFileName)) then Exit;
+
+  // Guard against opening binary files in the text editor
+  if IsKnownBinaryExtension(AFileName) or IsKnownImageExtension(AFileName) or
+     (not IsFileLikelyText(AFileName)) then
+  begin
+    MessageDlg('Cannot Open Binary File',
+      'This file appears to be a binary or non-text file and cannot be edited in Notepad:' +
+      LineEnding + LineEnding + AFileName, mtInformation, [mbOK], 0);
+    Exit;
+  end;
+
   if not PromptSaveIfModified then Exit;
 
   try
     FS := TFileStream.Create(AFileName, fmOpenRead or fmShareDenyNone);
     try
+      if FS.Size > WARN_FILE_BYTES then
+      begin
+        if MessageDlg('Large File',
+          Format('"%s" is %s. Opening very large files in the editor may take a moment. Continue?',
+            [ExtractFileName(AFileName), FormatFileSize(FS.Size)]),
+          mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
+          Exit;
+      end;
       SetLength(RawBytes, FS.Size);
       if FS.Size > 0 then
         FS.ReadBuffer(RawBytes[1], FS.Size);
@@ -5095,6 +5454,7 @@ begin
     SynEdit1.Modified := False;
     SynEdit1.ClearUndo;
     SynEdit1.Invalidate;
+    RecalcNotepadCharCount;
 
     FCurrentFileName := AFileName;
     FIsModified := False;
@@ -5160,11 +5520,13 @@ end;
 
 procedure TfrmMain.UpdateNotepadStatus;
 var
-  ModStr: string;
+  ModStr, NewCap: string;
 begin
   if FIsModified then ModStr := 'Modified' else ModStr := 'Saved';
-  lblNotepadStatus.Caption := Format('Line: %d  Col: %d | Lines: %d | Chars: %d | UTF-8 | %s',
-    [SynEdit1.CaretY, SynEdit1.CaretX, SynEdit1.Lines.Count, Length(SynEdit1.Text), ModStr]);
+  NewCap := Format('Line: %d  Col: %d | Lines: %d | Chars: %d | UTF-8 | %s',
+    [SynEdit1.CaretY, SynEdit1.CaretX, SynEdit1.Lines.Count, FCachedCharCount, ModStr]);
+  if lblNotepadStatus.Caption <> NewCap then
+    lblNotepadStatus.Caption := NewCap;
 end;
 
 procedure TfrmMain.UpdateSaveButtonState;
@@ -5189,6 +5551,8 @@ begin
 
   btnSaveFile.Enabled := CanSave;
   btnSaveAs.Enabled := CanSaveAs;
+  btnUndo.Enabled := OnNotepadTab and SynEdit1.CanUndo;
+  btnRedo.Enabled := OnNotepadTab and SynEdit1.CanRedo;
   if Assigned(btnCloseFile) then
     btnCloseFile.Enabled := CanClose;
 
@@ -5245,7 +5609,8 @@ begin
           (Ext = '.xslt') or (Ext = '.resx') or (Ext = '.manifest') or (Ext = '.pom') or
           (Ext = '.kml') or (Ext = '.gpx') or (Ext = '.config') or (Ext = '.nuspec') or
           (Ext = '.props') or (Ext = '.targets') or (Ext = '.wxs') or (Ext = '.wxi') or
-          (Ext = '.csproj') or (Ext = '.vbproj') or (Ext = '.fsproj') or (Ext = '.vcxproj') then
+          (Ext = '.csproj') or (Ext = '.vbproj') or (Ext = '.fsproj') or (Ext = '.vcxproj') or
+          (Ext = '.lpi') or (Ext = '.lps') then
     cmbSyntax.ItemIndex := 5
 
   // 6. CSS & Stylesheets
@@ -5257,11 +5622,11 @@ begin
           (Ext = '.php7') or (Ext = '.php8') or (Ext = '.phtml') or (Ext = '.phps') then
     cmbSyntax.ItemIndex := 7
 
-  // 8. C / C++ / C#
+  // 8. C / C++ / C# / Go / Rust
   else if (Ext = '.c') or (Ext = '.cpp') or (Ext = '.cc') or (Ext = '.cxx') or
           (Ext = '.h') or (Ext = '.hpp') or (Ext = '.hxx') or (Ext = '.hh') or
           (Ext = '.cs') or (Ext = '.ino') or (Ext = '.cu') or (Ext = '.cuh') or
-          (Ext = '.m') or (Ext = '.mm') or (Ext = '.idl') then
+          (Ext = '.m') or (Ext = '.mm') or (Ext = '.idl') or (Ext = '.go') or (Ext = '.rs') then
     cmbSyntax.ItemIndex := 8
 
   // 9. Java & Kotlin / JVM
@@ -5270,7 +5635,7 @@ begin
 
   // 10. SQL & Databases
   else if (Ext = '.sql') or (Ext = '.ddl') or (Ext = '.dml') or (Ext = '.pgsql') or
-          (Ext = '.plsql') or (Ext = '.sqlite') or (Ext = '.cql') then
+          (Ext = '.plsql') or (Ext = '.cql') then
     cmbSyntax.ItemIndex := 10
 
   // 11. Batch / Windows Command
@@ -5283,9 +5648,10 @@ begin
           (Ext = '.gitconfig') or (Ext = '.toml') or (Ext = '.yaml') or (Ext = '.yml') then
     cmbSyntax.ItemIndex := 12
 
-  // 13. Unix Shell Script / Bash / Zsh
+  // 13. Unix Shell Script / Bash / Zsh / PowerShell
   else if (Ext = '.sh') or (Ext = '.bash') or (Ext = '.zsh') or (Ext = '.ksh') or
-          (Ext = '.csh') or (Ext = '.tcsh') or (Ext = '.fish') then
+          (Ext = '.csh') or (Ext = '.tcsh') or (Ext = '.fish') or
+          (Ext = '.ps1') or (Ext = '.psm1') or (Ext = '.psd1') then
     cmbSyntax.ItemIndex := 13
 
   // 14. Perl
@@ -5302,7 +5668,7 @@ begin
     cmbSyntax.ItemIndex := 16
 
   // 17. TeX & LaTeX
-  else if (Ext = '.tex') or (Ext = '.ltx') or (Ext = '.sty') or (Ext = '.cls') or
+  else if (Ext = '.tex') or (Ext = '.ltx') or (Ext = '.sty') or
           (Ext = '.bib') or (Ext = '.dtx') or (Ext = '.ins') then
     cmbSyntax.ItemIndex := 17
 
@@ -5327,30 +5693,7 @@ end;
 
 procedure TfrmMain.ApplySyntax(Index: Integer);
 begin
-  case Index of
-    1: SynEdit1.Highlighter := FHighlighterPas;
-    2: SynEdit1.Highlighter := FHighlighterPython;
-    3: SynEdit1.Highlighter := FHighlighterJS;
-    4: SynEdit1.Highlighter := FHighlighterHTML;
-    5: SynEdit1.Highlighter := FHighlighterXML;
-    6: SynEdit1.Highlighter := FHighlighterCSS;
-    7: SynEdit1.Highlighter := FHighlighterPHP;
-    8: SynEdit1.Highlighter := FHighlighterCpp;
-    9: SynEdit1.Highlighter := FHighlighterJava;
-    10: SynEdit1.Highlighter := FHighlighterSQL;
-    11: SynEdit1.Highlighter := FHighlighterBat;
-    12: SynEdit1.Highlighter := FHighlighterIni;
-    13: SynEdit1.Highlighter := FHighlighterSh;
-    14: SynEdit1.Highlighter := FHighlighterPerl;
-    15: SynEdit1.Highlighter := FHighlighterVB;
-    16: SynEdit1.Highlighter := FHighlighterDiff;
-    17: SynEdit1.Highlighter := FHighlighterTeX;
-    18: SynEdit1.Highlighter := FHighlighterLFM;
-    19: SynEdit1.Highlighter := FHighlighterPo;
-    20: SynEdit1.Highlighter := FHighlighterMarkdown;
-    else
-      SynEdit1.Highlighter := nil;
-  end;
+  SynEdit1.Highlighter := GetOrCreateHighlighter(Index);
   SynEdit1.Invalidate;
 end;
 
@@ -5364,6 +5707,7 @@ begin
   if not PromptSaveIfModified then Exit;
 
   SynEdit1.Clear;
+  FCachedCharCount := 0;
   FCurrentFileName := '';
   FIsModified := False;
   lblCurrentFile.Caption := 'Untitled';
@@ -5381,6 +5725,7 @@ begin
   if not PromptSaveIfModified then Exit;
 
   SynEdit1.Clear;
+  FCachedCharCount := 0;
   FCurrentFileName := '';
   FIsModified := False;
   lblCurrentFile.Caption := 'Untitled';
@@ -5394,10 +5739,10 @@ end;
 
 procedure TfrmMain.btnOpenFileClick(Sender: TObject);
 begin
+  OpenDialog1.Title := 'Open File';
+  OpenDialog1.Filter := FDefaultOpenFilter;
   if OpenDialog1.Execute then
-  begin
     OpenFileInNotepad(OpenDialog1.FileName);
-  end;
 end;
 
 procedure TfrmMain.btnSaveFileClick(Sender: TObject);
@@ -5406,6 +5751,8 @@ begin
 end;
 
 procedure TfrmMain.btnSaveAsClick(Sender: TObject);
+var
+  PrevFileName: string;
 begin
   if FCurrentFileName <> '' then
     SaveDialog1.FileName := FCurrentFileName
@@ -5414,10 +5761,15 @@ begin
 
   if SaveDialog1.Execute then
   begin
+    PrevFileName := FCurrentFileName;
     FCurrentFileName := SaveDialog1.FileName;
     if SaveCurrentFile then
+    begin
       RememberRecentFile(FCurrentFileName);
-    AutoDetectHighlighter(FCurrentFileName);
+      AutoDetectHighlighter(FCurrentFileName);
+    end
+    else
+      FCurrentFileName := PrevFileName;
     UpdateSaveButtonState;
   end;
 end;
@@ -5683,6 +6035,7 @@ begin
       Caption := 'Ace''s Utilities - *Untitled';
     end;
   end;
+  RecalcNotepadCharCount;
   UpdateNotepadStatus;
   UpdateSaveButtonState;
 end;
@@ -5916,9 +6269,17 @@ begin
   try
     mmoQuickNotes.Lines.SaveToFile(Path);
     FNotesModified := False;
+    FNotesDirtyTick := 0;
   except
     // ignore
   end;
+end;
+
+procedure TfrmMain.FlushQuickNotesIfDirty(AForce: Boolean);
+begin
+  if not FNotesModified then Exit;
+  if AForce or ((FNotesDirtyTick > 0) and ((GetTickCount64 - FNotesDirtyTick) >= 1500)) then
+    SaveQuickNotes;
 end;
 
 {$IFDEF WINDOWS}
@@ -5926,57 +6287,51 @@ function TfrmMain.GetWinClipboardText(out AText: string; out AOpened: Boolean): 
 var
   hData: HANDLE;
   pData: Pointer;
-  Retries: Integer;
 begin
   Result := False;
   AOpened := False;
   AText := '';
-  for Retries := 1 to 5 do
-  begin
-    if OpenClipboard(0) then
+  // Non-blocking: if another app holds the clipboard lock, let the next timer tick retry
+  if not OpenClipboard(0) then
+    Exit;
+  AOpened := True;
+  try
+    if IsClipboardFormatAvailable(CF_UNICODETEXT) then
     begin
-      AOpened := True;
-      try
-        if IsClipboardFormatAvailable(CF_UNICODETEXT) then
+      hData := GetClipboardData(CF_UNICODETEXT);
+      if hData <> 0 then
+      begin
+        pData := GlobalLock(hData);
+        if pData <> nil then
         begin
-          hData := GetClipboardData(CF_UNICODETEXT);
-          if hData <> 0 then
-          begin
-            pData := GlobalLock(hData);
-            if pData <> nil then
-            begin
-              try
-                AText := UTF8Encode(WideString(PWideChar(pData)));
-                Result := (AText <> '');
-              finally
-                GlobalUnlock(hData);
-              end;
-            end;
-          end;
-        end
-        else if IsClipboardFormatAvailable(CF_TEXT) then
-        begin
-          hData := GetClipboardData(CF_TEXT);
-          if hData <> 0 then
-          begin
-            pData := GlobalLock(hData);
-            if pData <> nil then
-            begin
-              try
-                AText := AnsiToUTF8(PAnsiChar(pData));
-                Result := (AText <> '');
-              finally
-                GlobalUnlock(hData);
-              end;
-            end;
+          try
+            AText := UTF8Encode(WideString(PWideChar(pData)));
+            Result := (AText <> '');
+          finally
+            GlobalUnlock(hData);
           end;
         end;
-      finally
-        CloseClipboard;
       end;
-      Exit;
+    end
+    else if IsClipboardFormatAvailable(CF_TEXT) then
+    begin
+      hData := GetClipboardData(CF_TEXT);
+      if hData <> 0 then
+      begin
+        pData := GlobalLock(hData);
+        if pData <> nil then
+        begin
+          try
+            AText := AnsiToUTF8(PAnsiChar(pData));
+            Result := (AText <> '');
+          finally
+            GlobalUnlock(hData);
+          end;
+        end;
+      end;
     end;
-    Sleep(15);
+  finally
+    CloseClipboard;
   end;
 end;
 {$ENDIF}
@@ -6050,8 +6405,9 @@ begin
     FMemoryFragments[i] := FMemoryFragments[i - 1];
   FMemoryFragments[0] := Frag;
 
-  // Prune to limit
-  PruneMemoryFragments;
+  // Prune to limit without an extra intermediate redraw
+  if (FMemoryLimit > 0) and (Length(FMemoryFragments) > FMemoryLimit) then
+    SetLength(FMemoryFragments, FMemoryLimit);
 
   // Refresh UI list view selecting the new fragment
   RefreshMemoryListView(True);
@@ -6271,6 +6627,7 @@ begin
     lblCurrentFile.Caption := '*Untitled Document';
 
   ActivateTab(tabNotepad);
+  RecalcNotepadCharCount;
   UpdateNotepadStatus;
   UpdateSaveButtonState;
   SetStatus(' Memory fragment transferred to Notepad (marked unsaved)');
@@ -6280,6 +6637,7 @@ end;
 procedure TfrmMain.cmbMemoryLimitChange(Sender: TObject);
 begin
   FMemoryLimit := GetMemoryCapacityFromIndex(cmbMemoryLimit.ItemIndex);
+  tmrClipboard.Enabled := (FMemoryLimit > 0);
   PruneMemoryFragments;
   UpdateMemoryStatusUI;
   SaveAllOptions;
@@ -6405,8 +6763,8 @@ end;
 procedure TfrmMain.mmoQuickNotesChange(Sender: TObject);
 begin
   FNotesModified := True;
+  FNotesDirtyTick := GetTickCount64;
   lblNotesStats.Caption := Format('%d chars | %d lines', [Length(mmoQuickNotes.Text), mmoQuickNotes.Lines.Count]);
-  SaveQuickNotes;
   UpdateMemoryButtonStates;
 end;
 
@@ -6564,10 +6922,16 @@ begin
 end;
 
 procedure TfrmMain.UpdateKeyboardAndTimerStatus;
-{$IFDEF WINDOWS}
 var
+  TimeStr: string;
+{$IFDEF WINDOWS}
   CapsLockOn, NumLockOn, InsertOn: Boolean;
+  CapsStr, NumStr, InsStr: string;
+{$ENDIF}
 begin
+  FlushQuickNotesIfDirty(False);
+
+  {$IFDEF WINDOWS}
   CapsLockOn := (GetKeyState(VK_CAPITAL) and 1) <> 0;
   NumLockOn  := (GetKeyState(VK_NUMLOCK) and 1) <> 0;
   if (PageControl1 <> nil) and (PageControl1.ActivePage = tabNotepad) and (SynEdit1 <> nil) then
@@ -6575,28 +6939,22 @@ begin
   else
     InsertOn := (GetKeyState(VK_INSERT) and 1) <> 0;
 
-  if CapsLockOn then
-    StatusBar1.Panels[3].Text := 'CAPS'
-  else
-    StatusBar1.Panels[3].Text := '';
+  if CapsLockOn then CapsStr := 'CAPS' else CapsStr := '';
+  if NumLockOn then NumStr := 'NUM' else NumStr := '';
+  if InsertOn then InsStr := 'OVR' else InsStr := 'INS';
 
-  if NumLockOn then
-    StatusBar1.Panels[4].Text := 'NUM'
-  else
-    StatusBar1.Panels[4].Text := '';
+  if StatusBar1.Panels[3].Text <> CapsStr then
+    StatusBar1.Panels[3].Text := CapsStr;
+  if StatusBar1.Panels[4].Text <> NumStr then
+    StatusBar1.Panels[4].Text := NumStr;
+  if StatusBar1.Panels[5].Text <> InsStr then
+    StatusBar1.Panels[5].Text := InsStr;
+  {$ENDIF}
 
-  if InsertOn then
-    StatusBar1.Panels[5].Text := 'OVR'
-  else
-    StatusBar1.Panels[5].Text := 'INS';
-
-  StatusBar1.Panels[6].Text := FormatDateTime('hh:nn:ss am/pm', Now);
+  TimeStr := FormatDateTime('hh:nn:ss am/pm', Now);
+  if StatusBar1.Panels[6].Text <> TimeStr then
+    StatusBar1.Panels[6].Text := TimeStr;
 end;
-{$ELSE}
-begin
-  StatusBar1.Panels[6].Text := FormatDateTime('hh:nn:ss am/pm', Now);
-end;
-{$ENDIF}
 
 procedure TfrmMain.pnlLinkWebClick(Sender: TObject);
 begin
@@ -6625,6 +6983,9 @@ end;
 
 procedure TfrmMain.LoadAboutContent;
 begin
+  if FAboutLoaded then Exit;
+  FAboutLoaded := True;
+
   try
     imgLinkWeb.Picture.PNG.LoadFromLazarusResource('search-the-web');
   except
@@ -6717,12 +7078,19 @@ begin
   mmoAboutFeatures.Lines.Add('   - Context-aware Ctrl+F, F5 and Ctrl+L; Explorer Alt+arrows; Notepad Ctrl+G, F3, Ctrl+H, Ctrl+W.');
   mmoAboutFeatures.Lines.Add('   - Recent Files list (last 10) and Help > Keyboard Shortcuts (F1).');
 
-  lblAboutTitle.Caption := 'Ace''s Utilities  v1.5.0';
+  lblAboutTitle.Caption := 'Ace''s Utilities  v1.6.0';
 
   mmoAboutBuildLog.Lines.Clear;
   mmoAboutBuildLog.Lines.Add('================================================================');
   mmoAboutBuildLog.Lines.Add('ACE''S UTILITIES - BUILD HISTORY & CHANGELOG');
   mmoAboutBuildLog.Lines.Add('================================================================');
+  mmoAboutBuildLog.Lines.Add('');
+  mmoAboutBuildLog.Lines.Add('[v1.6.0] - 2026-11-27');
+  mmoAboutBuildLog.Lines.Add('  * Fast Cold Startup: Lazy-instantiated all 40 syntax highlighters (Notepad + Preview), deferred About tab assets and Context Menu registry scanning until visited, eliminated triple Explorer population and redundant theme passes at launch, and added extension-based shell icon caching (SHGFI_USEFILEATTRIBUTES).');
+  mmoAboutBuildLog.Lines.Add('  * Binary Preview Protection: Replaced the simple null-byte check with an authoritative binary classifier in AceCore (known binary extensions, magic headers, control-byte & invalid UTF-8 detection), capped text preview reads at 128 KB, and guarded Notepad against opening binary files.');
+  mmoAboutBuildLog.Lines.Add('  * Glitch-Free Refreshes: Wrapped Explorer navigation, refresh, and theme switching in atomic WM_SETREDRAW + RedrawWindow blocks; cached per-handle ListView/TreeView theming to eliminate tab-switch flicker; batched File Search result insertions; debounced Quick Notes auto-save; cached Notepad char count; and avoided unnecessary status bar repaints.');
+  mmoAboutBuildLog.Lines.Add('  * Explorer Navigation Polish: Widened and clearly labeled Back/Forward/Up/Refresh/+Folder buttons in MainForm.lfm, added TNavHistory with deduplication and destination tooltips, added mouse Back/Forward thumb button support (WM_APPCOMMAND), fixed Up at drive roots, added multi-select Copy/Recycle Bin delete, and prevented accidental folder delete/rename when nothing is selected.');
+  mmoAboutBuildLog.Lines.Add('  * Streaming Content Search & Fixes: Rewrote content search to stream 64 KB chunks and skip binaries, expanded environment variables in Context Menu validation, fixed Applications scope remapping, restored OpenDialog filter after browsing executables, and kept Preview non-focus-stealing during arrow-key browsing.');
   mmoAboutBuildLog.Lines.Add('');
   mmoAboutBuildLog.Lines.Add('[v1.5.0] - 2026-10-26');
   mmoAboutBuildLog.Lines.Add('  * Main Menu Bar: Added File / Edit / View / Go / Tools / Help menus that expose every tab and toolbar action, with a custom-drawn dark menu bar in Dark Mode. The old header strip (tray, association, dark mode and tab-style buttons) now lives in the menus.');
@@ -6884,36 +7252,113 @@ begin
 end;
 
 function TfrmMain.GetUserSpecialPath(const AFoId: string): string;
+{$IFDEF WINDOWS}
+var
+  PathBuf: array[0..MAX_PATH] of Char;
+  OneDriveDir: string;
+{$ENDIF}
 begin
+  Result := '';
   {$IFDEF WINDOWS}
-  if SameText(AFoId, 'Downloads') then
-    Result := SysUtils.GetEnvironmentVariable('USERPROFILE') + '\Downloads'
-  else if SameText(AFoId, 'Documents') then
-    Result := SysUtils.GetEnvironmentVariable('USERPROFILE') + '\Documents'
+  if SameText(AFoId, 'Documents') then
+  begin
+    if SHGetFolderPath(0, CSIDL_PERSONAL, 0, 0, PathBuf) = S_OK then
+      Result := PathBuf;
+    if (Result = '') or (not DirectoryExists(Result)) then
+      Result := SysUtils.GetEnvironmentVariable('USERPROFILE') + '\Documents';
+  end
   else if SameText(AFoId, 'Pictures') then
-    Result := SysUtils.GetEnvironmentVariable('USERPROFILE') + '\Pictures'
+  begin
+    if SHGetFolderPath(0, CSIDL_MYPICTURES, 0, 0, PathBuf) = S_OK then
+      Result := PathBuf;
+    if (Result = '') or (not DirectoryExists(Result)) then
+      Result := SysUtils.GetEnvironmentVariable('USERPROFILE') + '\Pictures';
+  end
+  else if SameText(AFoId, 'Downloads') then
+  begin
+    Result := SysUtils.GetEnvironmentVariable('USERPROFILE') + '\Downloads';
+    if not DirectoryExists(Result) then
+    begin
+      OneDriveDir := SysUtils.GetEnvironmentVariable('ONEDRIVE');
+      if (OneDriveDir <> '') and DirectoryExists(OneDriveDir + '\Downloads') then
+        Result := OneDriveDir + '\Downloads';
+    end;
+  end
   else
     Result := SysUtils.GetEnvironmentVariable('USERPROFILE');
   {$ELSE}
   Result := GetUserDir + AFoId;
   {$ENDIF}
-  if not DirectoryExists(Result) then
+  if (Result = '') or (not DirectoryExists(Result)) then
     Result := GetUserDir;
+end;
+
+function TfrmMain.GetExplorerSelectedItemPath: string;
+begin
+  Result := '';
+  if Assigned(ShellListViewExplorer.Selected) then
+    Result := ShellListViewExplorer.GetPathFromItem(ShellListViewExplorer.Selected);
 end;
 
 function TfrmMain.GetExplorerSelectedPath: string;
 begin
-  Result := '';
-  if Assigned(ShellListViewExplorer.Selected) then
-    Result := ShellListViewExplorer.GetPathFromItem(ShellListViewExplorer.Selected)
-  else
+  Result := GetExplorerSelectedItemPath;
+  if Result = '' then
     Result := ShellListViewExplorer.Root;
 end;
 
 procedure TfrmMain.UpdateExplorerNavButtons;
+var
+  Target, ParentDir, LabelName: string;
+  FocusLost: Boolean;
 begin
-  btnExpBack.Enabled := (FExpHistoryIndex > 0);
-  btnExpForward.Enabled := (FExpHistoryIndex < FExpHistory.Count - 1);
+  FocusLost := False;
+
+  btnExpBack.Enabled := (FExpHistory <> nil) and FExpHistory.CanGoBack;
+  if btnExpBack.Enabled then
+  begin
+    Target := FExpHistory.BackTarget;
+    LabelName := ExtractFileName(ExcludeTrailingPathDelimiter(Target));
+    if LabelName = '' then LabelName := Target;
+    btnExpBack.Hint := 'Back to ' + LabelName + ' (Alt+Left)';
+  end
+  else
+  begin
+    btnExpBack.Hint := 'Back (Alt+Left)';
+    if ActiveControl = btnExpBack then FocusLost := True;
+  end;
+
+  btnExpForward.Enabled := (FExpHistory <> nil) and FExpHistory.CanGoForward;
+  if btnExpForward.Enabled then
+  begin
+    Target := FExpHistory.ForwardTarget;
+    LabelName := ExtractFileName(ExcludeTrailingPathDelimiter(Target));
+    if LabelName = '' then LabelName := Target;
+    btnExpForward.Hint := 'Forward to ' + LabelName + ' (Alt+Right)';
+  end
+  else
+  begin
+    btnExpForward.Hint := 'Forward (Alt+Right)';
+    if ActiveControl = btnExpForward then FocusLost := True;
+  end;
+
+  ParentDir := GetParentDirectory(ShellListViewExplorer.Root);
+  btnExpUp.Enabled := (ParentDir <> '');
+  if btnExpUp.Enabled then
+  begin
+    LabelName := ExtractFileName(ExcludeTrailingPathDelimiter(ParentDir));
+    if LabelName = '' then LabelName := ParentDir;
+    btnExpUp.Hint := 'Up to ' + LabelName + ' (Alt+Up / Backspace)';
+  end
+  else
+  begin
+    btnExpUp.Hint := 'Up one level (Alt+Up / Backspace)';
+    if ActiveControl = btnExpUp then FocusLost := True;
+  end;
+
+  // Keep keyboard focus alive if the user clicked a nav button that just hit the boundary
+  if FocusLost and ShellListViewExplorer.CanFocus then
+    ShellListViewExplorer.SetFocus;
 end;
 
 procedure TfrmMain.EnsureExplorerSystemImageList;
@@ -6940,7 +7385,69 @@ begin
 end;
 {$ENDIF}
 
-procedure TfrmMain.AutoFitListViewColumns(ALV: TWinControl; AColumns: TListColumns; MaxColWidth: Integer = 450);
+function TfrmMain.GetExplorerIconIndex(const APath: string; AIsFolder: Boolean): Integer;
+{$IFDEF WINDOWS}
+var
+  SFI: TSHFileInfoW;
+  Ext, FakeName: string;
+  CacheIdx: Integer;
+  PerFileIcon: Boolean;
+begin
+  Result := -1;
+  if APath = '' then Exit;
+
+  if AIsFolder then
+  begin
+    if FExpFolderIconIndex < 0 then
+    begin
+      FillChar(SFI, SizeOf(SFI), 0);
+      if SHGetFileInfoW('folder', FILE_ATTRIBUTE_DIRECTORY, SFI, SizeOf(SFI),
+         SHGFI_SYSICONINDEX or SHGFI_SMALLICON or SHGFI_USEFILEATTRIBUTES) <> 0 then
+        FExpFolderIconIndex := SFI.iIcon;
+    end;
+    Exit(FExpFolderIconIndex);
+  end;
+
+  Ext := LowerCase(ExtractFileExt(APath));
+  // Only executables, icons, shortcuts, and cursors carry unique per-file embedded icons
+  PerFileIcon := (Ext = '.exe') or (Ext = '.ico') or (Ext = '.lnk') or
+                 (Ext = '.cur') or (Ext = '.ani') or (Ext = '.scr') or (Ext = '.cpl');
+
+  if not PerFileIcon then
+  begin
+    if Ext = '' then
+      FakeName := 'file'
+    else
+      FakeName := 'file' + Ext;
+
+    if (FExpIconCache <> nil) and FExpIconCache.Find(FakeName, CacheIdx) then
+      Exit(Integer(PtrInt(FExpIconCache.Objects[CacheIdx])));
+
+    FillChar(SFI, SizeOf(SFI), 0);
+    if SHGetFileInfoW(PWideChar(UTF8Decode(FakeName)), FILE_ATTRIBUTE_NORMAL, SFI, SizeOf(SFI),
+       SHGFI_SYSICONINDEX or SHGFI_SMALLICON or SHGFI_USEFILEATTRIBUTES) <> 0 then
+    begin
+      Result := SFI.iIcon;
+      if FExpIconCache <> nil then
+        FExpIconCache.AddObject(FakeName, TObject(PtrInt(Result)));
+    end;
+    Exit;
+  end;
+
+  // Per-file icon lookup for .exe/.ico/.lnk
+  FillChar(SFI, SizeOf(SFI), 0);
+  if SHGetFileInfoW(PWideChar(UTF8Decode(APath)), 0, SFI, SizeOf(SFI),
+     SHGFI_SYSICONINDEX or SHGFI_SMALLICON) <> 0 then
+    Result := SFI.iIcon;
+end;
+{$ELSE}
+begin
+  Result := -1;
+end;
+{$ENDIF}
+
+procedure TfrmMain.AutoFitListViewColumns(ALV: TWinControl; AColumns: TListColumns;
+  MaxColWidth: Integer = 450; ADeferRedraw: Boolean = False);
 var
   i, ItemW, HdrW, FinalW: Integer;
   Cap: string;
@@ -6955,7 +7462,8 @@ begin
   else
     LV := nil;
 
-  SendMessage(ALV.Handle, WM_SETREDRAW, WPARAM(False), 0);
+  if not ADeferRedraw then
+    SendMessage(ALV.Handle, WM_SETREDRAW, WPARAM(False), 0);
   try
     for i := 0 to AColumns.Count - 1 do
     begin
@@ -6982,20 +7490,86 @@ begin
       if (MaxColWidth > 0) and (FinalW > MaxColWidth) then
         FinalW := MaxColWidth;
 
-      SendMessage(ALV.Handle, LVM_SETCOLUMNWIDTH, WPARAM(i), LPARAM(FinalW));
       AColumns[i].Width := FinalW;
     end;
   finally
-    SendMessage(ALV.Handle, WM_SETREDRAW, WPARAM(True), 0);
-    ALV.Invalidate;
+    if not ADeferRedraw then
+    begin
+      SendMessage(ALV.Handle, WM_SETREDRAW, WPARAM(True), 0);
+      RedrawWindow(ALV.Handle, nil, 0,
+        RDW_ERASE or RDW_FRAME or RDW_INVALIDATE or RDW_ALLCHILDREN);
+    end;
   end;
   {$ENDIF}
+end;
+
+procedure TfrmMain.EnsureExplorerInitialized;
+begin
+  if FExplorerInitialized then Exit;
+  FExplorerInitialized := True;
+  if (FExpDefaultFolder = '') or (not DirectoryExists(FExpDefaultFolder)) then
+    FExpDefaultFolder := GetUserDesktopPath;
+  NavigateExplorerTo(FExpDefaultFolder, True);
+end;
+
+procedure TfrmMain.RefreshExplorerView(const ASelectName: string);
+var
+  CurPath, PrevSelName: string;
+  i: Integer;
+begin
+  CurPath := ShellListViewExplorer.Root;
+  if (CurPath = '') or (not DirectoryExists(CurPath)) then Exit;
+
+  if ASelectName <> '' then
+    PrevSelName := ASelectName
+  else if ShellListViewExplorer.Selected <> nil then
+    PrevSelName := ShellListViewExplorer.Selected.Caption
+  else
+    PrevSelName := '';
+
+  {$IFDEF WINDOWS}
+  if ShellListViewExplorer.HandleAllocated then
+    SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(False), 0);
+  {$ENDIF}
+  try
+    ShellListViewExplorer.UpdateView;
+    EnsureExplorerSystemImageList;
+    SortExplorerList;
+    FExpNeedsSort := False;
+    AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns, 450, True);
+
+    if PrevSelName <> '' then
+    begin
+      for i := 0 to ShellListViewExplorer.Items.Count - 1 do
+      begin
+        if SameText(ShellListViewExplorer.Items[i].Caption, PrevSelName) then
+        begin
+          ShellListViewExplorer.ItemIndex := i;
+          ShellListViewExplorer.Selected := ShellListViewExplorer.Items[i];
+          ShellListViewExplorer.Items[i].MakeVisible(False);
+          Break;
+        end;
+      end;
+    end;
+  finally
+    {$IFDEF WINDOWS}
+    if ShellListViewExplorer.HandleAllocated then
+    begin
+      SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(True), 0);
+      RedrawWindow(ShellListViewExplorer.Handle, nil, 0,
+        RDW_ERASE or RDW_FRAME or RDW_INVALIDATE or RDW_ALLCHILDREN);
+    end;
+    {$ENDIF}
+  end;
+  UpdateExplorerNavButtons;
+  SetStatus(Format(' Explorer: %s (%d items)', [CurPath, ShellListViewExplorer.Items.Count]));
 end;
 
 procedure TfrmMain.NavigateExplorerTo(const APath: string; AddToHistory: Boolean = True);
 var
   CleanPath, TargetFile, TargetName: string;
   i: Integer;
+  SameFolder: Boolean;
 begin
   CleanPath := StripPathQuotes(APath);
 
@@ -7015,35 +7589,35 @@ begin
     CleanPath := ExtractFileDir(CleanPath);
   end;
 
+  CleanPath := NormalizeDirPath(CleanPath);
+
   if not DirectoryExists(CleanPath) then
   begin
     MessageDlg('Cannot Find Folder', 'The path "' + CleanPath + '" does not exist.', mtError, [mbOK], 0);
     Exit;
   end;
 
+  FExplorerInitialized := True;
+  SameFolder := SameText(NormalizeDirPath(ShellListViewExplorer.Root), CleanPath);
+
   FExpNavigating := True;
+  {$IFDEF WINDOWS}
+  if ShellListViewExplorer.HandleAllocated then
+    SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(False), 0);
+  {$ENDIF}
   try
-    ShellListViewExplorer.Root := CleanPath;
+    if (not SameFolder) or (ShellListViewExplorer.Items.Count = 0) then
+      ShellListViewExplorer.Root := CleanPath;
+
     edtExpPath.Text := CleanPath;
     EnsureExplorerSystemImageList;
 
-    try
-      ShellTreeViewExplorer.Path := CleanPath;
-    except
-    end;
-
-    if AddToHistory then
-    begin
-      while FExpHistory.Count > FExpHistoryIndex + 1 do
-        FExpHistory.Delete(FExpHistory.Count - 1);
-      FExpHistory.Add(CleanPath);
-      FExpHistoryIndex := FExpHistory.Count - 1;
-    end;
-
-    UpdateExplorerNavButtons;
-    SetStatus(' Explorer: ' + CleanPath);
+    if AddToHistory and (FExpHistory <> nil) then
+      FExpHistory.Push(CleanPath);
 
     SortExplorerList;
+    FExpNeedsSort := (not ShellListViewExplorer.HandleAllocated);
+    AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns, 450, True);
 
     // If a target file was identified, select it in the explorer list and preview it
     if TargetFile <> '' then
@@ -7059,43 +7633,75 @@ begin
           Break;
         end;
       end;
-
-      if FileExists(TargetFile) then
-        PreviewExplorerFile(TargetFile);
     end;
+
+    // Sync left folder tree without re-triggering navigation
+    if not SameText(NormalizeDirPath(ShellTreeViewExplorer.Path), CleanPath) then
+    begin
+      try
+        ShellTreeViewExplorer.Path := CleanPath;
+      except
+      end;
+    end;
+
+    UpdateExplorerNavButtons;
+    SetStatus(Format(' Explorer: %s (%d items)', [CleanPath, ShellListViewExplorer.Items.Count]));
   finally
+    {$IFDEF WINDOWS}
+    if ShellListViewExplorer.HandleAllocated then
+    begin
+      SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(True), 0);
+      RedrawWindow(ShellListViewExplorer.Handle, nil, 0,
+        RDW_ERASE or RDW_FRAME or RDW_INVALIDATE or RDW_ALLCHILDREN);
+    end;
+    {$ENDIF}
     FExpNavigating := False;
   end;
 
-  Application.ProcessMessages;
-  AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns);
+  if (TargetFile <> '') and FileExists(TargetFile) then
+    PreviewExplorerFile(TargetFile, False);
 end;
 
 procedure TfrmMain.btnExpBackClick(Sender: TObject);
+var
+  Target: string;
 begin
-  if FExpHistoryIndex > 0 then
+  if FExpHistory = nil then Exit;
+  while FExpHistory.CanGoBack do
   begin
-    Dec(FExpHistoryIndex);
-    NavigateExplorerTo(FExpHistory[FExpHistoryIndex], False);
+    Target := FExpHistory.GoBack;
+    if DirectoryExists(Target) then
+    begin
+      NavigateExplorerTo(Target, False);
+      Exit;
+    end;
   end;
+  UpdateExplorerNavButtons;
 end;
 
 procedure TfrmMain.btnExpForwardClick(Sender: TObject);
+var
+  Target: string;
 begin
-  if FExpHistoryIndex < FExpHistory.Count - 1 then
+  if FExpHistory = nil then Exit;
+  while FExpHistory.CanGoForward do
   begin
-    Inc(FExpHistoryIndex);
-    NavigateExplorerTo(FExpHistory[FExpHistoryIndex], False);
+    Target := FExpHistory.GoForward;
+    if DirectoryExists(Target) then
+    begin
+      NavigateExplorerTo(Target, False);
+      Exit;
+    end;
   end;
+  UpdateExplorerNavButtons;
 end;
 
 procedure TfrmMain.btnExpUpClick(Sender: TObject);
 var
-  CurPath, ParentPath: string;
+  ParentPath: string;
 begin
-  CurPath := ShellListViewExplorer.Root;
-  ParentPath := ExtractFileDir(ExcludeTrailingPathDelimiter(CurPath));
-  if (ParentPath <> '') and DirectoryExists(ParentPath) and (ParentPath <> CurPath) then
+  ParentPath := GetParentDirectory(ShellListViewExplorer.Root);
+  if (ParentPath <> '') and DirectoryExists(ParentPath) then
     NavigateExplorerTo(ParentPath);
 end;
 
@@ -7105,10 +7711,8 @@ var
 begin
   CurPath := ShellListViewExplorer.Root;
   if not DirectoryExists(CurPath) then Exit;
-  ShellListViewExplorer.UpdateView;
-  SortExplorerList;
-  AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns);
-  SetStatus(' Refreshed: ' + CurPath);
+  RefreshExplorerView;
+  SetStatus(Format(' Refreshed: %s (%d items)', [CurPath, ShellListViewExplorer.Items.Count]));
 end;
 
 procedure TfrmMain.btnExpDefaultClick(Sender: TObject);
@@ -7149,14 +7753,13 @@ begin
   try
     if cbExpPreviewAlways.Checked then
     begin
-      SelPath := GetExplorerSelectedPath;
+      SelPath := GetExplorerSelectedItemPath;
       if (SelPath <> '') and FileExists(SelPath) then
-        PreviewExplorerFile(SelPath)
+        PreviewExplorerFile(SelPath, False)
       else if Assigned(frmPreview) then
       begin
         if not frmPreview.Visible then
-          frmPreview.Show;
-        frmPreview.BringToFront;
+          frmPreview.ShowNoActivate;
       end;
     end
     else
@@ -7174,14 +7777,21 @@ begin
   end;
 end;
 
-procedure TfrmMain.PreviewExplorerFile(const APath: string);
+procedure TfrmMain.PreviewExplorerFile(const APath: string; AAutoTriggered: Boolean);
 var
   FS: TFileStream;
   SizeBytes: Int64;
   SizeStr, DateStr, TypeStr, FileName: string;
+  CanPreview: Boolean;
 begin
-  if not FileExists(APath) then Exit;
+  if (APath = '') or (not FileExists(APath)) or DirectoryExists(APath) then Exit;
   if Assigned(frmPreview) and frmPreview.Visible and (frmPreview.CurrentPath = APath) then Exit;
+
+  CanPreview := IsPreviewableFile(APath);
+  // On automatic selection change, never pop open the preview window for binary files.
+  // If the preview window is already open, update it to the clean binary Info Card so stale text isn't left behind.
+  if AAutoTriggered and (not CanPreview) and ((not Assigned(frmPreview)) or (not frmPreview.Visible)) then
+    Exit;
 
   FileName := ExtractFileName(APath);
   try
@@ -7205,8 +7815,13 @@ begin
     frmPreview.ShowFile(APath, FileName, SizeStr, DateStr, TypeStr, SizeBytes, FDarkMode);
     if not frmPreview.Visible then
     begin
-      frmPreview.Show;
-      frmPreview.BringToFront;
+      if AAutoTriggered then
+        frmPreview.ShowNoActivate
+      else
+      begin
+        frmPreview.Show;
+        frmPreview.BringToFront;
+      end;
     end;
   end;
 end;
@@ -7218,11 +7833,18 @@ begin
   FolderName := 'New Folder';
   if InputQuery('New Folder', 'Enter name for the new folder:', FolderName) then
   begin
+    FolderName := Trim(FolderName);
+    if not IsValidFileName(FolderName) then
+    begin
+      MessageDlg('Invalid Folder Name',
+        'Folder names cannot be empty, end with a dot/space, or contain \ / : * ? " < > |.',
+        mtWarning, [mbOK], 0);
+      Exit;
+    end;
     NewPath := IncludeTrailingPathDelimiter(ShellListViewExplorer.Root) + FolderName;
     if CreateDir(NewPath) then
     begin
-      ShellListViewExplorer.UpdateView;
-      SortExplorerList;
+      RefreshExplorerView(FolderName);
       SetStatus(' Created folder: ' + NewPath);
     end
     else
@@ -7289,9 +7911,9 @@ end;
 
 procedure TfrmMain.ShellListViewExplorerDblClick(Sender: TObject);
 var
-  SelPath, Ext: string;
+  SelPath: string;
 begin
-  SelPath := GetExplorerSelectedPath;
+  SelPath := GetExplorerSelectedItemPath;
   if SelPath = '' then Exit;
 
   if DirectoryExists(SelPath) then
@@ -7300,29 +7922,20 @@ begin
     Exit;
   end;
 
-  Ext := LowerCase(ExtractFileExt(SelPath));
-  if (Ext = '.txt') or (Ext = '.md') or (Ext = '.markdown') or (Ext = '.log') or
-     (Ext = '.pas') or (Ext = '.pp') or (Ext = '.lpr') or (Ext = '.lfm') or
-     (Ext = '.py') or (Ext = '.json') or (Ext = '.xml') or (Ext = '.html') or
-     (Ext = '.css') or (Ext = '.js') or (Ext = '.sql') or (Ext = '.bat') or
-     (Ext = '.ini') or (Ext = '.cfg') or (Ext = '.yaml') or (Ext = '.yml') then
-  begin
-    OpenFileInNotepad(SelPath);
-  end
+  if IsTextFile(SelPath) then
+    OpenFileInNotepad(SelPath)
   else
-  begin
     OpenDocument(SelPath);
-  end;
 end;
 
 procedure TfrmMain.ShellListViewExplorerSelectItem(Sender: TObject; Item: TListItem; Selected: Boolean);
 var
   SelPath: string;
 begin
-  if not Selected or (Item = nil) then Exit;
+  if FExpNavigating or (not Selected) or (Item = nil) then Exit;
   SelPath := ShellListViewExplorer.GetPathFromItem(Item);
   if (cbExpPreviewAlways.Checked or (Assigned(frmPreview) and frmPreview.Visible)) and FileExists(SelPath) then
-    PreviewExplorerFile(SelPath);
+    PreviewExplorerFile(SelPath, True);
 end;
 
 procedure TfrmMain.ShellListViewExplorerKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
@@ -7353,18 +7966,21 @@ end;
 
 procedure TfrmMain.popExplorerPopup(Sender: TObject);
 var
-  HasSel: Boolean;
+  HasSel, IsSelFile: Boolean;
+  SelPath: string;
 begin
   HasSel := (ShellListViewExplorer.Selected <> nil);
+  SelPath := GetExplorerSelectedItemPath;
+  IsSelFile := HasSel and (SelPath <> '') and FileExists(SelPath) and (not DirectoryExists(SelPath));
   miExpOpen.Enabled := HasSel;
   miExpOpenAssociated.Enabled := HasSel;
-  miExpNotepad.Enabled := HasSel;
+  miExpNotepad.Enabled := IsSelFile and (not IsKnownBinaryExtension(SelPath)) and (not IsKnownImageExtension(SelPath));
   miExpPreview.Enabled := HasSel or cbExpPreviewAlways.Checked or (Assigned(frmPreview) and frmPreview.Visible);
   miExpPreview.Checked := cbExpPreviewAlways.Checked;
   miExpReveal.Enabled := True;
   miExpCopyPath.Enabled := HasSel;
   miExpCopyName.Enabled := HasSel;
-  miExpRename.Enabled := HasSel;
+  miExpRename.Enabled := HasSel and (ShellListViewExplorer.SelCount = 1);
   miExpDelete.Enabled := HasSel;
 end;
 
@@ -7377,7 +7993,7 @@ procedure TfrmMain.miExpOpenAssociatedClick(Sender: TObject);
 var
   SelPath: string;
 begin
-  SelPath := GetExplorerSelectedPath;
+  SelPath := GetExplorerSelectedItemPath;
   if SelPath = '' then Exit;
 
   {$IFDEF WINDOWS}
@@ -7391,11 +8007,9 @@ procedure TfrmMain.miExpNotepadClick(Sender: TObject);
 var
   SelPath: string;
 begin
-  SelPath := GetExplorerSelectedPath;
-  if (SelPath <> '') and FileExists(SelPath) then
-  begin
+  SelPath := GetExplorerSelectedItemPath;
+  if (SelPath <> '') and FileExists(SelPath) and (not DirectoryExists(SelPath)) then
     OpenFileInNotepad(SelPath);
-  end;
 end;
 
 procedure TfrmMain.miExpRevealClick(Sender: TObject);
@@ -7417,41 +8031,96 @@ end;
 
 procedure TfrmMain.miExpCopyPathClick(Sender: TObject);
 var
+  SL: TStringList;
+  i: Integer;
   SelPath: string;
 begin
-  SelPath := GetExplorerSelectedPath;
-  if SelPath <> '' then
-    Clipboard.AsText := SelPath;
+  if ShellListViewExplorer.SelCount > 1 then
+  begin
+    SL := TStringList.Create;
+    try
+      for i := 0 to ShellListViewExplorer.Items.Count - 1 do
+        if ShellListViewExplorer.Items[i].Selected then
+          SL.Add(ShellListViewExplorer.GetPathFromItem(ShellListViewExplorer.Items[i]));
+      if SL.Count > 0 then
+      begin
+        Clipboard.AsText := TrimRight(SL.Text);
+        SetStatus(Format(' Copied %d paths to clipboard', [SL.Count]));
+      end;
+    finally
+      SL.Free;
+    end;
+  end
+  else
+  begin
+    SelPath := GetExplorerSelectedItemPath;
+    if SelPath <> '' then
+    begin
+      Clipboard.AsText := SelPath;
+      SetStatus(' Copied path: ' + SelPath);
+    end;
+  end;
 end;
 
 procedure TfrmMain.miExpCopyNameClick(Sender: TObject);
 var
+  SL: TStringList;
+  i: Integer;
   SelPath: string;
 begin
-  SelPath := GetExplorerSelectedPath;
-  if SelPath <> '' then
-    Clipboard.AsText := ExtractFileName(SelPath);
+  if ShellListViewExplorer.SelCount > 1 then
+  begin
+    SL := TStringList.Create;
+    try
+      for i := 0 to ShellListViewExplorer.Items.Count - 1 do
+        if ShellListViewExplorer.Items[i].Selected then
+          SL.Add(ShellListViewExplorer.Items[i].Caption);
+      if SL.Count > 0 then
+      begin
+        Clipboard.AsText := TrimRight(SL.Text);
+        SetStatus(Format(' Copied %d names to clipboard', [SL.Count]));
+      end;
+    finally
+      SL.Free;
+    end;
+  end
+  else
+  begin
+    SelPath := GetExplorerSelectedItemPath;
+    if SelPath <> '' then
+    begin
+      Clipboard.AsText := ExtractFileName(SelPath);
+      SetStatus(' Copied name: ' + ExtractFileName(SelPath));
+    end;
+  end;
 end;
 
 procedure TfrmMain.miExpRenameClick(Sender: TObject);
 var
   SelPath, OldName, NewName, NewPath, Dir: string;
 begin
-  SelPath := GetExplorerSelectedPath;
+  SelPath := GetExplorerSelectedItemPath;
   if SelPath = '' then Exit;
 
   OldName := ExtractFileName(SelPath);
   NewName := OldName;
   if InputQuery('Rename', 'Enter new name for "' + OldName + '":', NewName) then
   begin
+    NewName := Trim(NewName);
     if (NewName <> '') and (NewName <> OldName) then
     begin
+      if not IsValidFileName(NewName) then
+      begin
+        MessageDlg('Invalid Name',
+          'Names cannot be empty, end with a dot/space, or contain \ / : * ? " < > |.',
+          mtWarning, [mbOK], 0);
+        Exit;
+      end;
       Dir := ExtractFileDir(SelPath);
       NewPath := IncludeTrailingPathDelimiter(Dir) + NewName;
       if RenameFile(SelPath, NewPath) then
       begin
-        ShellListViewExplorer.UpdateView;
-        SortExplorerList;
+        RefreshExplorerView(NewName);
         SetStatus(' Renamed to: ' + NewPath);
       end
       else
@@ -7462,67 +8131,89 @@ end;
 
 procedure TfrmMain.miExpDeleteClick(Sender: TObject);
 var
-  SelPath: string;
-  Res: Integer;
+  Paths: TStringList;
+  i, Res: Integer;
+  PromptText, P: string;
   {$IFDEF WINDOWS}
-  ShOp: TSHFileOpStruct;
-  FromBuf: array of Char;
+  ShOp: TSHFileOpStructW;
+  DoubleNullStr: UnicodeString;
   {$ENDIF}
 begin
-  SelPath := GetExplorerSelectedPath;
-  if SelPath = '' then Exit;
+  if ShellListViewExplorer.Selected = nil then Exit;
 
-  Res := MessageDlg('Confirm Delete', 'Are you sure you want to send this item to the Recycle Bin?'#13#10 + SelPath,
-    mtConfirmation, [mbYes, mbNo], 0);
-  if Res <> mrYes then Exit;
+  Paths := TStringList.Create;
+  try
+    for i := 0 to ShellListViewExplorer.Items.Count - 1 do
+      if ShellListViewExplorer.Items[i].Selected then
+      begin
+        P := ShellListViewExplorer.GetPathFromItem(ShellListViewExplorer.Items[i]);
+        if P <> '' then
+          Paths.Add(P);
+      end;
 
-  {$IFDEF WINDOWS}
-  SetLength(FromBuf, Length(SelPath) + 2);
-  Move(SelPath[1], FromBuf[0], Length(SelPath));
-  FromBuf[Length(SelPath)] := #0;
-  FromBuf[Length(SelPath) + 1] := #0;
+    if Paths.Count = 0 then Exit;
 
-  FillChar(ShOp, SizeOf(ShOp), 0);
-  ShOp.Wnd := Handle;
-  ShOp.wFunc := FO_DELETE;
-  ShOp.pFrom := @FromBuf[0];
-  ShOp.fFlags := FOF_ALLOWUNDO or FOF_SILENT or FOF_NOCONFIRMATION;
-  SHFileOperation(ShOp);
-  {$ELSE}
-  if DirectoryExists(SelPath) then
-    RemoveDir(SelPath)
-  else
-    DeleteFile(SelPath);
-  {$ENDIF}
-  ShellListViewExplorer.UpdateView;
-  SortExplorerList;
+    if Paths.Count = 1 then
+      PromptText := 'Are you sure you want to send this item to the Recycle Bin?' + LineEnding + Paths[0]
+    else
+      PromptText := Format('Are you sure you want to send %d selected items to the Recycle Bin?', [Paths.Count]);
+
+    Res := MessageDlg('Confirm Delete', PromptText, mtConfirmation, [mbYes, mbNo], 0);
+    if Res <> mrYes then Exit;
+
+    {$IFDEF WINDOWS}
+    DoubleNullStr := '';
+    for i := 0 to Paths.Count - 1 do
+      DoubleNullStr := DoubleNullStr + UTF8Decode(Paths[i]) + #0;
+    DoubleNullStr := DoubleNullStr + #0;
+
+    FillChar(ShOp, SizeOf(ShOp), 0);
+    ShOp.Wnd := Handle;
+    ShOp.wFunc := FO_DELETE;
+    ShOp.pFrom := PWideChar(DoubleNullStr);
+    ShOp.fFlags := FOF_ALLOWUNDO or FOF_SILENT or FOF_NOCONFIRMATION;
+    SHFileOperationW(@ShOp);
+    {$ELSE}
+    for i := 0 to Paths.Count - 1 do
+      if DirectoryExists(Paths[i]) then
+        RemoveDir(Paths[i])
+      else
+        DeleteFile(Paths[i]);
+    {$ENDIF}
+  finally
+    Paths.Free;
+  end;
+
+  RefreshExplorerView;
 end;
 
 procedure TfrmMain.ShellListViewExplorerFileAdded(Sender: TObject; Item: TListItem);
 var
   ItemPath: string;
   FTime: LongInt;
-  {$IFDEF WINDOWS}
-  SFI: TSHFileInfoW;
-  Res: DWORD_PTR;
-  {$ENDIF}
+  IsDir: Boolean;
+  IconIdx: Integer;
 begin
   if Item = nil then Exit;
   ItemPath := ShellListViewExplorer.GetPathFromItem(Item);
   if Item is TShellListItem then
-    FTime := TShellListItem(Item).FileInfo.Time
+  begin
+    IsDir := TShellListItem(Item).isFolder;
+    FTime := TShellListItem(Item).FileInfo.Time;
+  end
   else
+  begin
+    IsDir := DirectoryExists(ItemPath);
     FTime := FileAge(ItemPath);
+  end;
 
   // Modernize Size column (Column 1, SubItems[0]): blank if folder, consistent KB/MB/GB format
   if Item.SubItems.Count > 0 then
   begin
-    if (Item is TShellListItem) and TShellListItem(Item).isFolder then
+    if IsDir then
       Item.SubItems[0] := ''
     else if (Item is TShellListItem) then
       Item.SubItems[0] := FormatFileSize(TShellListItem(Item).FileInfo.Size, False)
-    else if DirectoryExists(ItemPath) then
-      Item.SubItems[0] := ''
     else
       Item.SubItems[0] := FormatFileSize(0, False);
   end;
@@ -7533,13 +8224,9 @@ begin
     Item.SubItems.Add('');
 
   {$IFDEF WINDOWS}
-  if ItemPath <> '' then
-  begin
-    Res := SHGetFileInfoW(PWideChar(UTF8Decode(ItemPath)), 0, SFI, SizeOf(SFI),
-      SHGFI_SYSICONINDEX or SHGFI_SMALLICON);
-    if Res <> 0 then
-      Item.ImageIndex := SFI.iIcon;
-  end;
+  IconIdx := GetExplorerIconIndex(ItemPath, IsDir);
+  if IconIdx >= 0 then
+    Item.ImageIndex := IconIdx;
   {$ENDIF}
 end;
 
@@ -7580,9 +8267,25 @@ begin
   if (AColumn < EXP_COL_NAME) or (AColumn > EXP_COL_DATE) then Exit;
   FExpSortColumn := AColumn;
   FExpSortAscending := AAscending;
-  UpdateExplorerSortIndicators;
-  SortExplorerList;
-  AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns);
+  {$IFDEF WINDOWS}
+  if ShellListViewExplorer.HandleAllocated then
+    SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(False), 0);
+  {$ENDIF}
+  try
+    UpdateExplorerSortIndicators;
+    SortExplorerList;
+    FExpNeedsSort := False;
+    AutoFitListViewColumns(ShellListViewExplorer, ShellListViewExplorer.Columns, 450, True);
+  finally
+    {$IFDEF WINDOWS}
+    if ShellListViewExplorer.HandleAllocated then
+    begin
+      SendMessage(ShellListViewExplorer.Handle, WM_SETREDRAW, WPARAM(True), 0);
+      RedrawWindow(ShellListViewExplorer.Handle, nil, 0,
+        RDW_ERASE or RDW_FRAME or RDW_INVALIDATE or RDW_ALLCHILDREN);
+    end;
+    {$ENDIF}
+  end;
   SaveAllOptions;
 end;
 
@@ -7992,7 +8695,7 @@ begin
   // Disabled items let Alt+arrows reach the focused control on other tabs
   miGoBack.Enabled := OnExplorer and btnExpBack.Enabled;
   miGoForward.Enabled := OnExplorer and btnExpForward.Enabled;
-  miGoUp.Enabled := OnExplorer;
+  miGoUp.Enabled := OnExplorer and btnExpUp.Enabled;
   miGoNewFolder.Enabled := OnExplorer;
   miGoSetDefault.Enabled := OnExplorer;
   miSortName.Checked := FExpSortColumn = EXP_COL_NAME;
@@ -8005,7 +8708,6 @@ end;
 
 procedure TfrmMain.miGoJumpClick(Sender: TObject);
 begin
-  ActivateTab(tabExplorer);
   if Sender = miGoDefault then btnExpDefaultClick(Sender)
   else if Sender = miGoDesktop then btnJumpDesktopClick(Sender)
   else if Sender = miGoDownloads then btnJumpDownloadsClick(Sender)
@@ -8013,6 +8715,7 @@ begin
   else if Sender = miGoPictures then btnJumpPicturesClick(Sender)
   else if Sender = miGoDriveC then btnJumpDriveCClick(Sender)
   else if Sender = miGoUserHome then btnJumpUserHomeClick(Sender);
+  ActivateTab(tabExplorer);
 end;
 
 procedure TfrmMain.miGoRefreshClick(Sender: TObject);

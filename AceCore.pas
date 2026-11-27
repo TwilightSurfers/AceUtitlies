@@ -23,6 +23,7 @@ const
   EXP_COL_DATE = 3;
 
   MAX_RECENT_FILES = 10;
+  MAX_NAV_HISTORY = 100;
 
 type
   { Snapshot of the fields the Explorer sort needs from a TShellListItem }
@@ -33,9 +34,44 @@ type
     Time: LongInt;   // DOS packed date/time as returned by FindFirst / FileAge
   end;
 
+  { Pure Back/Forward navigation history stack for The Real Explorer }
+  TNavHistory = class
+  private
+    FItems: TStringList;
+    FIndex: Integer;
+    FMaxEntries: Integer;
+    function GetCount: Integer;
+    function GetCurrent: string;
+    function GetItem(AIndex: Integer): string;
+  public
+    constructor Create(AMaxEntries: Integer = MAX_NAV_HISTORY);
+    destructor Destroy; override;
+    procedure Clear;
+    // Records a visit; consecutive duplicate paths (case-insensitive, normalized) are ignored.
+    procedure Push(const APath: string);
+    function CanGoBack: Boolean;
+    function CanGoForward: Boolean;
+    function BackTarget: string;
+    function ForwardTarget: string;
+    // Moves back/forward and returns the target path (or '' if at the boundary).
+    function GoBack: string;
+    function GoForward: string;
+    property Count: Integer read GetCount;
+    property Index: Integer read FIndex;
+    property Current: string read GetCurrent;
+    property Items[AIndex: Integer]: string read GetItem; default;
+  end;
+
 // Path input normalization: strips any number of leading/trailing quote
 // characters (" or ') and surrounding whitespace, e.g. ""C:\x"" -> C:\x
 function StripPathQuotes(const APath: string): string;
+// Normalizes a directory path for comparison/display (keeps drive roots like C:\,
+// strips trailing delimiter on subfolders).
+function NormalizeDirPath(const APath: string): string;
+// Returns the parent directory of APath, or '' when already at a root (C:\, \\server\share\).
+function GetParentDirectory(const APath: string): string;
+// Validates a single file or folder name (not a full path) for Rename / New Folder.
+function IsValidFileName(const AName: string): Boolean;
 
 // Search pattern handling. Patterns are parsed once (trimmed, empties removed
 // and lowercased when ACaseSensitive is False) so the per-file match in the
@@ -46,6 +82,17 @@ function MatchWildcard(const AStr, APattern: string): Boolean;
 
 function FormatFileSize(ASize: Int64; IsFolder: Boolean = False): string;
 function IsPdfFile(const APath: string): Boolean;
+function IsKnownImageExtension(const APath: string): Boolean;
+function IsKnownBinaryExtension(const APath: string): Boolean;
+function IsKnownTextExtension(const APath: string): Boolean;
+// Inspects raw bytes to decide whether a sample is human-readable text rather than binary.
+function IsBufferText(ABuf: PByte; ALen: Integer): Boolean;
+// Safe, authoritative check for whether a file on disk should be treated as text.
+// Rejects known binary/image/PDF extensions immediately and probes file content
+// (catching misnamed binaries and extensionless binary blobs).
+function IsFileLikelyText(const APath: string; AMaxProbeBytes: Integer = 8192): Boolean;
+// Returns True when the file is an image, PDF, or verified text file.
+function IsPreviewableFilePath(const APath: string): Boolean;
 
 // Notepad text helpers
 function CleanAITells(const AText: string): string;
@@ -82,6 +129,200 @@ begin
   while (Length(Result) > 0) and (Result[Length(Result)] in ['"', '''']) do
     Delete(Result, Length(Result), 1);
   Result := Trim(Result);
+end;
+
+function NormalizeDirPath(const APath: string): string;
+var
+  S: string;
+  P: Integer;
+begin
+  S := StripPathQuotes(APath);
+  if S = '' then Exit('');
+
+  // Windows drive root: "C:" or "C:\" -> "C:\"
+  if (Length(S) = 2) and (S[2] = ':') then
+    Exit(S + PathDelim);
+  if (Length(S) = 3) and (S[2] = ':') and (S[3] = PathDelim) then
+    Exit(S);
+
+  // Unix root "/"
+  if S = PathDelim then
+    Exit(S);
+
+  // Strip trailing slashes unless UNC root \\server\share\
+  if Copy(S, 1, 2) = PathDelim + PathDelim then
+  begin
+    while (Length(S) > 2) and (S[Length(S)] = PathDelim) do
+      Delete(S, Length(S), 1);
+    // Keep trailing slash if it's strictly \\server\share (only one delim after \\)
+    P := PosEx(PathDelim, S, 3);
+    if (P > 0) and (PosEx(PathDelim, S, P + 1) = 0) then
+      Exit(S + PathDelim);
+    Exit(S);
+  end;
+
+  Result := ExcludeTrailingPathDelimiter(S);
+  if (Length(Result) = 2) and (Result[2] = ':') then
+    Result := Result + PathDelim;
+end;
+
+function GetParentDirectory(const APath: string): string;
+var
+  Norm, Trimmed: string;
+  P: Integer;
+begin
+  Norm := NormalizeDirPath(APath);
+  if Norm = '' then Exit('');
+
+  // Already at drive root (e.g. C:\) or Unix root (/)
+  if (Norm = PathDelim) or ((Length(Norm) = 3) and (Norm[2] = ':') and (Norm[3] = PathDelim)) then
+    Exit('');
+
+  // Already at UNC share root (\\server\share\)
+  if Copy(Norm, 1, 2) = PathDelim + PathDelim then
+  begin
+    Trimmed := ExcludeTrailingPathDelimiter(Norm);
+    P := PosEx(PathDelim, Trimmed, 3);
+    if (P = 0) or (PosEx(PathDelim, Trimmed, P + 1) = 0) then
+      Exit('');
+  end;
+
+  Result := ExtractFileDir(ExcludeTrailingPathDelimiter(Norm));
+  if Result = '' then Exit('');
+  Result := NormalizeDirPath(Result);
+  if SameText(Result, Norm) then
+    Result := '';
+end;
+
+function IsValidFileName(const AName: string): Boolean;
+var
+  i: Integer;
+  S: string;
+const
+  IllegalChars: set of Char = ['\', '/', ':', '*', '?', '"', '<', '>', '|'];
+begin
+  S := Trim(AName);
+  if (S = '') or (S = '.') or (S = '..') then
+    Exit(False);
+  // Windows rejects trailing dots or spaces in filenames
+  if AName[Length(AName)] in ['.', ' '] then
+    Exit(False);
+  for i := 1 to Length(AName) do
+    if (AName[i] in IllegalChars) or (Ord(AName[i]) < 32) then
+      Exit(False);
+  Result := True;
+end;
+
+{ TNavHistory }
+
+constructor TNavHistory.Create(AMaxEntries: Integer);
+begin
+  inherited Create;
+  FItems := TStringList.Create;
+  FIndex := -1;
+  if AMaxEntries < 2 then
+    FMaxEntries := 2
+  else
+    FMaxEntries := AMaxEntries;
+end;
+
+destructor TNavHistory.Destroy;
+begin
+  FItems.Free;
+  inherited Destroy;
+end;
+
+procedure TNavHistory.Clear;
+begin
+  FItems.Clear;
+  FIndex := -1;
+end;
+
+function TNavHistory.GetCount: Integer;
+begin
+  Result := FItems.Count;
+end;
+
+function TNavHistory.GetCurrent: string;
+begin
+  if (FIndex >= 0) and (FIndex < FItems.Count) then
+    Result := FItems[FIndex]
+  else
+    Result := '';
+end;
+
+function TNavHistory.GetItem(AIndex: Integer): string;
+begin
+  Result := FItems[AIndex];
+end;
+
+procedure TNavHistory.Push(const APath: string);
+var
+  Norm: string;
+begin
+  Norm := NormalizeDirPath(APath);
+  if Norm = '' then Exit;
+
+  // Do not push consecutive duplicate locations
+  if (FIndex >= 0) and (FIndex < FItems.Count) and SameText(FItems[FIndex], Norm) then
+    Exit;
+
+  // Truncate forward stack
+  while FItems.Count > FIndex + 1 do
+    FItems.Delete(FItems.Count - 1);
+
+  FItems.Add(Norm);
+  while FItems.Count > FMaxEntries do
+    FItems.Delete(0);
+  FIndex := FItems.Count - 1;
+end;
+
+function TNavHistory.CanGoBack: Boolean;
+begin
+  Result := FIndex > 0;
+end;
+
+function TNavHistory.CanGoForward: Boolean;
+begin
+  Result := (FIndex >= 0) and (FIndex < FItems.Count - 1);
+end;
+
+function TNavHistory.BackTarget: string;
+begin
+  if CanGoBack then
+    Result := FItems[FIndex - 1]
+  else
+    Result := '';
+end;
+
+function TNavHistory.ForwardTarget: string;
+begin
+  if CanGoForward then
+    Result := FItems[FIndex + 1]
+  else
+    Result := '';
+end;
+
+function TNavHistory.GoBack: string;
+begin
+  if CanGoBack then
+  begin
+    Dec(FIndex);
+    Result := FItems[FIndex];
+  end
+  else
+    Result := '';
+end;
+
+function TNavHistory.GoForward: string;
+begin
+  if CanGoForward then
+  begin
+    Inc(FIndex);
+    Result := FItems[FIndex];
+  end
+  else
+    Result := '';
 end;
 
 procedure ParseSearchPatterns(const APattern: string; ACaseSensitive: Boolean; AList: TStrings);
@@ -210,6 +451,359 @@ end;
 function IsPdfFile(const APath: string): Boolean;
 begin
   Result := SameText(ExtractFileExt(APath), '.pdf');
+end;
+
+function IsKnownImageExtension(const APath: string): Boolean;
+var
+  Ext: string;
+begin
+  Ext := LowerCase(ExtractFileExt(APath));
+  Result := (Ext = '.png') or (Ext = '.jpg') or (Ext = '.jpeg') or (Ext = '.bmp') or
+            (Ext = '.ico') or (Ext = '.gif') or (Ext = '.jfif') or (Ext = '.tif') or
+            (Ext = '.tiff') or (Ext = '.xpm');
+end;
+
+function IsKnownBinaryExtension(const APath: string): Boolean;
+var
+  Ext: string;
+begin
+  Ext := LowerCase(ExtractFileExt(APath));
+  if Ext = '' then Exit(False);
+  Result :=
+    // Executables, libraries, object & bytecode files
+    (Ext = '.exe') or (Ext = '.dll') or (Ext = '.sys') or (Ext = '.ocx') or
+    (Ext = '.cpl') or (Ext = '.scr') or (Ext = '.msi') or (Ext = '.msp') or
+    (Ext = '.cab') or (Ext = '.com') or (Ext = '.drv') or (Ext = '.efi') or
+    (Ext = '.so') or (Ext = '.dylib') or (Ext = '.a') or (Ext = '.o') or
+    (Ext = '.obj') or (Ext = '.lib') or (Ext = '.ppu') or (Ext = '.dcu') or
+    (Ext = '.pyc') or (Ext = '.pyo') or (Ext = '.class') or (Ext = '.jar') or
+    (Ext = '.war') or (Ext = '.ear') or (Ext = '.dex') or (Ext = '.apk') or
+    (Ext = '.ipa') or (Ext = '.wasm') or (Ext = '.res') or (Ext = '.or') or
+    (Ext = '.pdb') or (Ext = '.dmp') or (Ext = '.lnk') or (Ext = '.cur') or
+    (Ext = '.ani') or (Ext = '.chm') or (Ext = '.hlp') or
+    // Archives & disk images
+    (Ext = '.zip') or (Ext = '.7z') or (Ext = '.rar') or (Ext = '.tar') or
+    (Ext = '.gz') or (Ext = '.tgz') or (Ext = '.bz2') or (Ext = '.xz') or
+    (Ext = '.zst') or (Ext = '.lz4') or (Ext = '.lzma') or (Ext = '.iso') or
+    (Ext = '.img') or (Ext = '.vhd') or (Ext = '.vhdx') or (Ext = '.vmdk') or
+    (Ext = '.dmg') or (Ext = '.deb') or (Ext = '.rpm') or
+    // Audio & Video
+    (Ext = '.mp3') or (Ext = '.wav') or (Ext = '.flac') or (Ext = '.ogg') or
+    (Ext = '.oga') or (Ext = '.opus') or (Ext = '.aac') or (Ext = '.m4a') or
+    (Ext = '.wma') or (Ext = '.mid') or (Ext = '.midi') or
+    (Ext = '.mp4') or (Ext = '.m4v') or (Ext = '.mkv') or (Ext = '.avi') or
+    (Ext = '.mov') or (Ext = '.wmv') or (Ext = '.flv') or (Ext = '.webm') or
+    (Ext = '.mpg') or (Ext = '.mpeg') or (Ext = '.3gp') or
+    // Documents, databases, fonts, binary images, raw data
+    (Ext = '.pdf') or (Ext = '.doc') or (Ext = '.docx') or (Ext = '.xls') or
+    (Ext = '.xlsx') or (Ext = '.ppt') or (Ext = '.pptx') or (Ext = '.odt') or
+    (Ext = '.ods') or (Ext = '.odp') or (Ext = '.epub') or (Ext = '.mobi') or
+    (Ext = '.db') or (Ext = '.sqlite') or (Ext = '.sqlite3') or (Ext = '.mdb') or
+    (Ext = '.accdb') or (Ext = '.ldb') or (Ext = '.pak') or (Ext = '.bin') or
+    (Ext = '.dat') or (Ext = '.idx') or (Ext = '.pack') or
+    (Ext = '.ttf') or (Ext = '.otf') or (Ext = '.woff') or (Ext = '.woff2') or
+    (Ext = '.eot') or (Ext = '.fon') or
+    (Ext = '.webp') or (Ext = '.heic') or (Ext = '.heif') or (Ext = '.avif') or
+    (Ext = '.psd') or (Ext = '.ai') or (Ext = '.eps') or (Ext = '.raw') or
+    (Ext = '.cr2') or (Ext = '.nef') or (Ext = '.dng') or (Ext = '.blend') or
+    (Ext = '.fbx') or (Ext = '.glb') or (Ext = '.3ds') or (Ext = '.swf');
+end;
+
+function IsKnownTextExtension(const APath: string): Boolean;
+var
+  Ext, BaseName: string;
+begin
+  if APath = '' then Exit(False);
+  Ext := LowerCase(ExtractFileExt(APath));
+  BaseName := LowerCase(ExtractFileName(APath));
+
+  // Common extensionless files & dotfiles
+  if (BaseName = 'dockerfile') or (BaseName = 'makefile') or (BaseName = 'gnumakefile') or
+     (BaseName = 'cmakelists.txt') or (BaseName = 'license') or (BaseName = 'readme') or
+     (BaseName = 'authors') or (BaseName = 'changelog') or (BaseName = 'contributing') or
+     (BaseName = 'gemfile') or (BaseName = 'procfile') or (BaseName = 'vagrantfile') or
+     (BaseName = 'rakefile') or (BaseName = '.gitignore') or (BaseName = '.gitattributes') or
+     (BaseName = '.gitmodules') or (BaseName = '.editorconfig') or (BaseName = '.env') or
+     (Pos('.env.', BaseName) = 1) or (BaseName = '.bashrc') or (BaseName = '.bash_profile') or
+     (BaseName = '.zshrc') or (BaseName = '.profile') or (BaseName = '.npmrc') or
+     (BaseName = '.prettierrc') or (BaseName = '.eslintrc') then
+    Exit(True);
+
+  if Ext = '' then Exit(False);
+
+  Result :=
+    (Ext = '.txt') or (Ext = '.md') or (Ext = '.markdown') or (Ext = '.mdown') or
+    (Ext = '.mkd') or (Ext = '.mkdn') or (Ext = '.mdwn') or (Ext = '.mdtxt') or (Ext = '.mdtext') or
+    (Ext = '.pas') or (Ext = '.pp') or (Ext = '.p') or (Ext = '.lpr') or (Ext = '.lfm') or
+    (Ext = '.lpi') or (Ext = '.lps') or (Ext = '.dfm') or (Ext = '.fmx') or (Ext = '.inc') or
+    (Ext = '.dpr') or (Ext = '.dpk') or (Ext = '.lrs') or
+    (Ext = '.py') or (Ext = '.pyw') or (Ext = '.pyi') or (Ext = '.pyx') or (Ext = '.pxd') or
+    (Ext = '.html') or (Ext = '.htm') or (Ext = '.xhtml') or (Ext = '.shtml') or (Ext = '.asp') or
+    (Ext = '.jsp') or (Ext = '.vue') or (Ext = '.svelte') or (Ext = '.twig') or
+    (Ext = '.xml') or (Ext = '.svg') or (Ext = '.xaml') or (Ext = '.plist') or (Ext = '.rss') or
+    (Ext = '.atom') or (Ext = '.xsd') or (Ext = '.xsl') or (Ext = '.xslt') or (Ext = '.resx') or
+    (Ext = '.manifest') or (Ext = '.pom') or (Ext = '.kml') or (Ext = '.gpx') or (Ext = '.config') or
+    (Ext = '.nuspec') or (Ext = '.props') or (Ext = '.targets') or (Ext = '.csproj') or
+    (Ext = '.vbproj') or (Ext = '.fsproj') or (Ext = '.vcxproj') or (Ext = '.sln') or
+    (Ext = '.php') or (Ext = '.php3') or (Ext = '.php4') or (Ext = '.php5') or (Ext = '.php7') or
+    (Ext = '.php8') or (Ext = '.phtml') or (Ext = '.phps') or
+    (Ext = '.css') or (Ext = '.scss') or (Ext = '.sass') or (Ext = '.less') or (Ext = '.pcss') or
+    (Ext = '.js') or (Ext = '.jsx') or (Ext = '.ts') or (Ext = '.tsx') or (Ext = '.mjs') or
+    (Ext = '.cjs') or (Ext = '.json') or (Ext = '.json5') or (Ext = '.jsonc') or (Ext = '.map') or
+    (Ext = '.webmanifest') or
+    (Ext = '.sql') or (Ext = '.ddl') or (Ext = '.dml') or (Ext = '.pgsql') or (Ext = '.plsql') or
+    (Ext = '.bat') or (Ext = '.cmd') or (Ext = '.btm') or
+    (Ext = '.ps1') or (Ext = '.psm1') or (Ext = '.psd1') or
+    (Ext = '.ini') or (Ext = '.cfg') or (Ext = '.conf') or (Ext = '.inf') or (Ext = '.log') or
+    (Ext = '.properties') or (Ext = '.desktop') or (Ext = '.service') or (Ext = '.gitconfig') or
+    (Ext = '.toml') or (Ext = '.yaml') or (Ext = '.yml') or (Ext = '.url') or (Ext = '.reg') or
+    (Ext = '.csv') or (Ext = '.tsv') or (Ext = '.diff') or (Ext = '.patch') or
+    (Ext = '.c') or (Ext = '.cpp') or (Ext = '.cc') or (Ext = '.cxx') or (Ext = '.h') or
+    (Ext = '.hpp') or (Ext = '.hxx') or (Ext = '.hh') or (Ext = '.cs') or (Ext = '.ino') or
+    (Ext = '.java') or (Ext = '.kt') or (Ext = '.kts') or (Ext = '.groovy') or (Ext = '.gradle') or
+    (Ext = '.go') or (Ext = '.rs') or (Ext = '.dart') or (Ext = '.zig') or (Ext = '.lua') or
+    (Ext = '.rb') or (Ext = '.r') or (Ext = '.swift') or (Ext = '.m') or (Ext = '.mm') or
+    (Ext = '.sh') or (Ext = '.bash') or (Ext = '.zsh') or (Ext = '.fish') or (Ext = '.env') or
+    (Ext = '.pl') or (Ext = '.pm') or (Ext = '.cgi') or
+    (Ext = '.vb') or (Ext = '.vbs') or (Ext = '.bas') or (Ext = '.cls') or (Ext = '.frm') or
+    (Ext = '.vba') or (Ext = '.tex') or (Ext = '.ltx') or (Ext = '.sty') or (Ext = '.bib') or
+    (Ext = '.po') or (Ext = '.pot') or (Ext = '.rst') or (Ext = '.adoc') or (Ext = '.cmake');
+end;
+
+function HasBinaryMagic(ABuf: PByte; ALen: Integer): Boolean;
+begin
+  Result := False;
+  if (ABuf = nil) or (ALen < 2) then Exit;
+
+  // PE/DOS executable (MZ) - check MZ + typical PE/DOS header markers or binary bytes later
+  if (ALen >= 4) then
+  begin
+    // %PDF-
+    if (ALen >= 5) and (ABuf[0] = $25) and (ABuf[1] = $50) and (ABuf[2] = $44) and
+       (ABuf[3] = $46) and (ABuf[4] = $2D) then Exit(True);
+    // ELF (\x7FELF)
+    if (ABuf[0] = $7F) and (ABuf[1] = $45) and (ABuf[2] = $4C) and (ABuf[3] = $46) then Exit(True);
+    // ZIP / DOCX / XLSX / JAR (PK\x03\x04 or PK\x05\x06)
+    if (ABuf[0] = $50) and (ABuf[1] = $4B) and
+       (((ABuf[2] = $03) and (ABuf[3] = $04)) or ((ABuf[2] = $05) and (ABuf[3] = $06))) then Exit(True);
+    // PNG (\x89PNG)
+    if (ABuf[0] = $89) and (ABuf[1] = $50) and (ABuf[2] = $4E) and (ABuf[3] = $47) then Exit(True);
+    // GIF (GIF87a / GIF89a)
+    if (ABuf[0] = $47) and (ABuf[1] = $49) and (ABuf[2] = $46) and (ABuf[3] = $38) then Exit(True);
+    // JPEG (\xFF\xD8\xFF)
+    if (ABuf[0] = $FF) and (ABuf[1] = $D8) and (ABuf[2] = $FF) then Exit(True);
+    // RAR (Rar!)
+    if (ABuf[0] = $52) and (ABuf[1] = $61) and (ABuf[2] = $72) and (ABuf[3] = $21) then Exit(True);
+    // 7z (7z\xBC\xAF)
+    if (ABuf[0] = $37) and (ABuf[1] = $7A) and (ABuf[2] = $BC) and (ABuf[3] = $AF) then Exit(True);
+    // bzip2 (BZh + digit '1'..'9')
+    if (ABuf[0] = $42) and (ABuf[1] = $5A) and (ABuf[2] = $68) and
+       (ABuf[3] >= Ord('1')) and (ABuf[3] <= Ord('9')) then Exit(True);
+    // gzip (\x1F\x8B\x08)
+    if (ABuf[0] = $1F) and (ABuf[1] = $8B) and (ABuf[2] = $08) then Exit(True);
+    // zstd (\x28\xB5\x2F\xFD)
+    if (ABuf[0] = $28) and (ABuf[1] = $B5) and (ABuf[2] = $2F) and (ABuf[3] = $FD) then Exit(True);
+    // xz (\xFD7zXZ)
+    if (ALen >= 5) and (ABuf[0] = $FD) and (ABuf[1] = $37) and (ABuf[2] = $7A) and
+       (ABuf[3] = $58) and (ABuf[4] = $5A) then Exit(True);
+    // OLE2 compound document (doc/xls/ppt/msi)
+    if (ABuf[0] = $D0) and (ABuf[1] = $CF) and (ABuf[2] = $11) and (ABuf[3] = $E0) then Exit(True);
+    // RIFF (WAV/AVI/WEBP), OggS, fLaC, wOFF, wOF2
+    if ((ABuf[0] = $52) and (ABuf[1] = $49) and (ABuf[2] = $46) and (ABuf[3] = $46)) or
+       ((ABuf[0] = $4F) and (ABuf[1] = $67) and (ABuf[2] = $67) and (ABuf[3] = $53)) or
+       ((ABuf[0] = $66) and (ABuf[1] = $4C) and (ABuf[2] = $61) and (ABuf[3] = $43)) or
+       ((ABuf[0] = $77) and (ABuf[1] = $4F) and (ABuf[2] = $46) and ((ABuf[3] = $46) or (ABuf[3] = $32))) then
+      Exit(True);
+    // Mach-O / Java class (CAFEBABE)
+    if (ABuf[0] = $CA) and (ABuf[1] = $FE) and (ABuf[2] = $BA) and (ABuf[3] = $BE) then Exit(True);
+    // SQLite header ("SQLite format 3")
+    if (ALen >= 15) and (ABuf[0] = Ord('S')) and (ABuf[1] = Ord('Q')) and
+       (ABuf[2] = Ord('L')) and (ABuf[3] = Ord('i')) and (ABuf[4] = Ord('t')) and
+       (ABuf[5] = Ord('e')) and (ABuf[6] = Ord(' ')) and (ABuf[7] = Ord('f')) then
+      Exit(True);
+    // ID3 audio tag (ID3 + version byte <= 4)
+    if (ABuf[0] = $49) and (ABuf[1] = $44) and (ABuf[2] = $33) and (ABuf[3] <= 4) then
+      Exit(True);
+  end;
+end;
+
+function IsValidUtf16Text(ABuf: PByte; ALen: Integer; BigEndian: Boolean): Boolean;
+var
+  i, CharCount, BadCount: Integer;
+  CodeUnit: Word;
+begin
+  if ALen < 4 then Exit(True);
+  CharCount := 0;
+  BadCount := 0;
+  i := 2; // skip 2-byte BOM
+  while i + 1 < ALen do
+  begin
+    if BigEndian then
+      CodeUnit := (Word(ABuf[i]) shl 8) or Word(ABuf[i + 1])
+    else
+      CodeUnit := Word(ABuf[i]) or (Word(ABuf[i + 1]) shl 8);
+    Inc(CharCount);
+    // NUL or disallowed C0 control characters
+    if (CodeUnit = 0) or
+       ((CodeUnit < 32) and (CodeUnit <> 9) and (CodeUnit <> 10) and (CodeUnit <> 12) and (CodeUnit <> 13)) or
+       (CodeUnit = $7F) then
+      Inc(BadCount);
+    Inc(i, 2);
+  end;
+  Result := (CharCount = 0) or (BadCount = 0);
+end;
+
+function IsBufferText(ABuf: PByte; ALen: Integer): Boolean;
+var
+  i, StartIdx, HighBytes, BadUtf8Bytes, Utf8SeqLen, j: Integer;
+  B, NextB: Byte;
+begin
+  if (ABuf = nil) or (ALen <= 0) then Exit(False);
+
+  // Check UTF-16 BOMs first (UTF-16 text legitimately contains #0 bytes)
+  if (ALen >= 2) and (ABuf[0] = $FF) and (ABuf[1] = $FE) then
+  begin
+    // Distinguish UTF-32 LE BOM (FF FE 00 00) from UTF-16 LE
+    if (ALen >= 4) and (ABuf[2] = 0) and (ABuf[3] = 0) then
+      Exit(False);
+    Exit(IsValidUtf16Text(ABuf, ALen, False));
+  end;
+  if (ALen >= 2) and (ABuf[0] = $FE) and (ABuf[1] = $FF) then
+    Exit(IsValidUtf16Text(ABuf, ALen, True));
+
+  // Reject well-known binary container/media/archive magic headers
+  if HasBinaryMagic(ABuf, ALen) then
+    Exit(False);
+
+  StartIdx := 0;
+  // Skip UTF-8 BOM if present
+  if (ALen >= 3) and (ABuf[0] = $EF) and (ABuf[1] = $BB) and (ABuf[2] = $BF) then
+    StartIdx := 3;
+
+  HighBytes := 0;
+  BadUtf8Bytes := 0;
+  i := StartIdx;
+  while i < ALen do
+  begin
+    B := ABuf[i];
+
+    // NUL byte or disallowed ASCII control characters -> binary
+    // Allow TAB ($09), LF ($0A), FF ($0C), CR ($0D), and ESC ($1B) is disallowed as binary indicator
+    if (B = 0) or
+       ((B < 32) and (B <> 9) and (B <> 10) and (B <> 12) and (B <> 13)) or
+       (B = $7F) then
+      Exit(False);
+
+    if B >= $80 then
+    begin
+      // Validate UTF-8 multi-byte sequence
+      if (B and $E0) = $C0 then Utf8SeqLen := 2
+      else if (B and $F0) = $E0 then Utf8SeqLen := 3
+      else if (B and $F8) = $F0 then Utf8SeqLen := 4
+      else Utf8SeqLen := 0;
+
+      if (Utf8SeqLen >= 2) and (i + Utf8SeqLen <= ALen) then
+      begin
+        // Check continuation bytes 10xxxxxx
+        for j := 1 to Utf8SeqLen - 1 do
+        begin
+          NextB := ABuf[i + j];
+          if (NextB and $C0) <> $80 then
+          begin
+            Utf8SeqLen := 0;
+            Break;
+          end;
+        end;
+        // Reject overlong 2-byte sequences ($C0, $C1) and out-of-range (> $F4)
+        if (Utf8SeqLen = 2) and (B < $C2) then Utf8SeqLen := 0;
+        if (Utf8SeqLen = 4) and (B > $F4) then Utf8SeqLen := 0;
+      end
+      else if (Utf8SeqLen >= 2) and (i + Utf8SeqLen > ALen) then
+      begin
+        // Truncated valid lead byte right at the end of the probe buffer: allow
+        Inc(HighBytes, ALen - i);
+        Break;
+      end;
+
+      if Utf8SeqLen >= 2 then
+      begin
+        Inc(HighBytes, Utf8SeqLen);
+        Inc(i, Utf8SeqLen);
+        Continue;
+      end
+      else
+      begin
+        Inc(HighBytes);
+        Inc(BadUtf8Bytes);
+      end;
+    end;
+
+    Inc(i);
+  end;
+
+  // High-entropy binary data without NUL/control bytes still produces many invalid UTF-8 bytes
+  // (whereas valid UTF-8 has BadUtf8Bytes = 0, and Western ANSI/CP1252 text has occasional accented chars)
+  if (BadUtf8Bytes > 0) and (BadUtf8Bytes * 10 > ALen) then
+    Exit(False);
+  // Also reject short buffers that are mostly invalid UTF-8
+  if (BadUtf8Bytes >= 4) and (BadUtf8Bytes * 4 > ALen) then
+    Exit(False);
+
+  Result := True;
+end;
+
+function IsFileLikelyText(const APath: string; AMaxProbeBytes: Integer): Boolean;
+var
+  FS: TFileStream;
+  Buf: array of Byte;
+  BytesRead: Integer;
+  KnownText: Boolean;
+begin
+  if (APath = '') or DirectoryExists(APath) or (not FileExists(APath)) then
+    Exit(False);
+
+  // 1. Fast reject known binary, image, and PDF extensions with zero disk I/O
+  if IsKnownBinaryExtension(APath) or IsKnownImageExtension(APath) or IsPdfFile(APath) then
+    Exit(False);
+
+  KnownText := IsKnownTextExtension(APath);
+  if AMaxProbeBytes < 256 then
+    AMaxProbeBytes := 256;
+
+  // 2. Probe initial bytes on disk (catches misnamed binaries and extensionless blobs)
+  try
+    FS := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+    try
+      if FS.Size = 0 then
+        Exit(KnownText);
+
+      // Refuse absurdly large unknown files (> 50 MB)
+      if (not KnownText) and (FS.Size > 50 * 1024 * 1024) then
+        Exit(False);
+
+      if FS.Size < AMaxProbeBytes then
+        SetLength(Buf, Integer(FS.Size))
+      else
+        SetLength(Buf, AMaxProbeBytes);
+
+      BytesRead := FS.Read(Buf[0], Length(Buf));
+      if BytesRead <= 0 then
+        Exit(KnownText);
+
+      Result := IsBufferText(@Buf[0], BytesRead);
+    finally
+      FS.Free;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
+function IsPreviewableFilePath(const APath: string): Boolean;
+begin
+  if (APath = '') or DirectoryExists(APath) or (not FileExists(APath)) then
+    Exit(False);
+  Result := IsKnownImageExtension(APath) or IsPdfFile(APath) or IsFileLikelyText(APath);
 end;
 
 function CleanAITells(const AText: string): string;

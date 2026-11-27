@@ -1329,94 +1329,126 @@ object frmMain: TfrmMain
           object btnExpBack: TButton
             Left = 6
             Height = 26
+            Hint = 'Back (Alt+Left)'
             Top = 5
-            Width = 32
-            Caption = '◀'
+            Width = 62
+            Caption = '◀ Back'
+            Enabled = False
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 0
             OnClick = btnExpBackClick
           end
           object btnExpForward: TButton
-            Left = 40
+            Left = 72
             Height = 26
+            Hint = 'Forward (Alt+Right)'
             Top = 5
-            Width = 32
-            Caption = '▶'
+            Width = 72
+            Caption = 'Fwd ▶'
+            Enabled = False
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 1
             OnClick = btnExpForwardClick
           end
           object btnExpUp: TButton
-            Left = 74
+            Left = 148
             Height = 26
+            Hint = 'Up one level (Alt+Up / Backspace)'
             Top = 5
-            Width = 44
+            Width = 54
             Caption = '▲ Up'
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 2
             OnClick = btnExpUpClick
           end
           object btnExpRefresh: TButton
-            Left = 120
+            Left = 206
             Height = 26
+            Hint = 'Refresh (F5)'
             Top = 5
-            Width = 60
+            Width = 76
             Caption = '⟳ Refresh'
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 3
             OnClick = btnExpRefreshClick
           end
           object btnExpDefault: TButton
-            Left = 182
+            Left = 286
             Height = 26
+            Hint = 'Default folder (Alt+Home)'
             Top = 5
-            Width = 68
+            Width = 76
             Caption = '🏠 Default'
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 4
             OnClick = btnExpDefaultClick
           end
           object edtExpPath: TEdit
-            Left = 254
-            Height = 26
+            Left = 366
+            Height = 23
+            Hint = 'Address bar (Ctrl+L) - paste a folder or file path and press Enter'
             Top = 7
-            Width = 506
+            Width = 366
             Anchors = [akTop, akLeft, akRight]
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 5
             OnKeyDown = edtExpPathKeyDown
           end
           object btnExpGo: TButton
-            Left = 764
+            Left = 736
             Height = 26
+            Hint = 'Go to path (Enter)'
             Top = 5
             Width = 36
             Anchors = [akTop, akRight]
             Caption = '➔'
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 6
             OnClick = btnExpGoClick
           end
           object btnExpSetDefault: TButton
-            Left = 804
+            Left = 776
             Height = 26
+            Hint = 'Save current folder as the startup default'
             Top = 5
-            Width = 96
+            Width = 98
             Anchors = [akTop, akRight]
             Caption = '⭐ Set Default'
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 7
             OnClick = btnExpSetDefaultClick
           end
           object btnExpPreview: TButton
-            Left = 904
+            Left = 878
             Height = 26
+            Hint = 'Toggle preview window (Ctrl+Shift+P)'
             Top = 5
-            Width = 76
+            Width = 78
             Anchors = [akTop, akRight]
             Caption = '👁 Preview'
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 8
             OnClick = btnExpPreviewClick
           end
           object btnExpNewFolder: TButton
-            Left = 984
+            Left = 960
             Height = 26
+            Hint = 'New folder (Ctrl+Shift+N)'
             Top = 5
-            Width = 52
+            Width = 76
             Anchors = [akTop, akRight]
             Caption = '+ Folder'
+            ParentShowHint = False
+            ShowHint = True
             TabOrder = 9
             OnClick = btnExpNewFolderClick
           end
@@ -1599,7 +1631,7 @@ object frmMain: TfrmMain
           Height = 25
           Top = 8
           Width = 320
-          Caption = 'Ace''s Utilities  v1.4.3'
+          Caption = 'Ace''s Utilities  v1.6.0'
           Font.Height = -19
           Font.Style = [fsBold]
           ParentFont = False

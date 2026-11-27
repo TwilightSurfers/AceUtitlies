@@ -85,6 +85,7 @@ type
   private
     FCurrentPath: string;
     FDarkMode: Boolean;
+    FThemeApplied: Boolean;
     FWrapPlugin: TLazSynEditLineWrapPlugin;
 
     FHighlighterPas: TSynPasSyn;
@@ -118,10 +119,12 @@ type
     procedure GoToPdfPage(AIndex: Integer);
     procedure ClosePdf;
     procedure ShowImagePanel(AShowPdfNav: Boolean);
+    function GetOrCreateHighlighter(AIndex: Integer): TSynCustomHighlighter;
+    procedure ApplySingleHighlighterTheme(AIndex: Integer; ADark: Boolean);
     procedure AutoDetectHighlighter(const AFileName: string);
     procedure ApplyHighlighterTheme(ADark: Boolean);
     function ConvertToUTF8(const S: string): string;
-    procedure LoadPreviewLines(const AFilePath: string; Lines: TStrings; MaxLines: Integer);
+    function LoadPreviewLines(const AFilePath: string; Lines: TStrings; MaxLines: Integer): Boolean;
     procedure ShowInfoCard(const AFilePath, AName, ASizeStr, ADateStr, ATypeStr: string; ASizeBytes: Int64);
     procedure SetWindowsTitleBarDark(AForm: TForm; ADark: Boolean);
     function IsTextFile(const APath: string): Boolean;
@@ -130,6 +133,7 @@ type
     destructor Destroy; override;
     procedure ShowFile(const APath: string; const AName, ASizeStr, ADateStr, ATypeStr: string;
       ASizeBytes: Int64; ADarkMode: Boolean);
+    procedure ShowNoActivate;
     procedure ApplyTheme(ADark: Boolean);
     property CurrentPath: string read FCurrentPath;
   end;
@@ -206,28 +210,9 @@ procedure TfrmPreview.FormCreate(Sender: TObject);
 begin
   FCurrentPath := '';
   FDarkMode := True;
+  FThemeApplied := False;
 
-  // Highlighters
-  FHighlighterPas := TSynPasSyn.Create(Self);
-  FHighlighterPython := TSynPythonSyn.Create(Self);
-  FHighlighterXML := TSynXMLSyn.Create(Self);
-  FHighlighterHTML := TSynHTMLSyn.Create(Self);
-  FHighlighterPHP := TSynPHPSyn.Create(Self);
-  FHighlighterCSS := TSynCssSyn.Create(Self);
-  FHighlighterJS := TSynJScriptSyn.Create(Self);
-  FHighlighterCpp := TSynCppSyn.Create(Self);
-  FHighlighterJava := TSynJavaSyn.Create(Self);
-  FHighlighterSQL := TSynSQLSyn.Create(Self);
-  FHighlighterBat := TSynBatSyn.Create(Self);
-  FHighlighterIni := TSynIniSyn.Create(Self);
-  FHighlighterDiff := TSynDiffSyn.Create(Self);
-  FHighlighterSh := TSynUNIXShellScriptSyn.Create(Self);
-  FHighlighterPerl := TSynPerlSyn.Create(Self);
-  FHighlighterVB := TSynVBSyn.Create(Self);
-  FHighlighterTeX := TSynTeXSyn.Create(Self);
-  FHighlighterLFM := TSynLFMSyn.Create(Self);
-  FHighlighterPo := TSynPoSyn.Create(Self);
-  FHighlighterMarkdown := TSynMarkdownSyn.Create(Self);
+  // Highlighters are created lazily on first use (keeps startup fast)
 
   FormStyle := fsStayOnTop;
   Position := poMainFormCenter;
@@ -239,9 +224,6 @@ begin
   FWrapPlugin := TLazSynEditLineWrapPlugin.Create(synPreview);
   synPreview.ScrollBars := ssVertical;
   synPreview.Keystrokes.ResetDefaults;
-
-  // Initialize theme and highlighters for immediate crisp dark/light styling
-  ApplyTheme(FDarkMode);
 end;
 
 procedure TfrmPreview.FormClose(Sender: TObject; var CloseAction: TCloseAction);
@@ -264,88 +246,9 @@ begin
 end;
 
 function TfrmPreview.IsTextFile(const APath: string): Boolean;
-var
-  Ext, BaseName: string;
-  FS: TFileStream;
-  Buf: array[0..1023] of Byte;
-  BytesRead, i: Integer;
 begin
-  if (APath = '') or DirectoryExists(APath) then Exit(False);
-  Ext := LowerCase(ExtractFileExt(APath));
-  BaseName := LowerCase(ExtractFileName(APath));
-
-  // 1. Common extensionless files & dotfiles
-  if (BaseName = 'dockerfile') or (BaseName = 'makefile') or (BaseName = 'gnumakefile') or
-     (BaseName = 'license') or (BaseName = 'readme') or (BaseName = 'authors') or
-     (BaseName = 'gemfile') or (BaseName = 'procfile') or (BaseName = 'vagrantfile') or
-     (BaseName = 'rakefile') or (BaseName = '.gitignore') or (BaseName = '.gitattributes') or
-     (BaseName = '.gitmodules') or (BaseName = '.editorconfig') or (BaseName = '.env') or
-     (Pos('.env.', BaseName) = 1) or (BaseName = '.bashrc') or (BaseName = '.bash_profile') or
-     (BaseName = '.zshrc') or (BaseName = '.profile') then
-    Exit(True);
-
-  // 2. Known code, script, web, markup, data & config extensions
-  if (Ext = '.txt') or (Ext = '.md') or (Ext = '.markdown') or (Ext = '.mdown') or (Ext = '.mkd') or
-     (Ext = '.pas') or (Ext = '.pp') or (Ext = '.p') or (Ext = '.lpr') or (Ext = '.lfm') or (Ext = '.dfm') or
-     (Ext = '.fmx') or (Ext = '.inc') or (Ext = '.dpr') or (Ext = '.dpk') or
-     (Ext = '.py') or (Ext = '.pyw') or (Ext = '.pyi') or (Ext = '.pyx') or (Ext = '.pxd') or
-     (Ext = '.html') or (Ext = '.htm') or (Ext = '.xhtml') or (Ext = '.shtml') or (Ext = '.asp') or
-     (Ext = '.jsp') or (Ext = '.vue') or (Ext = '.svelte') or (Ext = '.twig') or
-     (Ext = '.xml') or (Ext = '.svg') or (Ext = '.xaml') or (Ext = '.plist') or (Ext = '.rss') or
-     (Ext = '.atom') or (Ext = '.xsd') or (Ext = '.xsl') or (Ext = '.xslt') or (Ext = '.resx') or
-     (Ext = '.manifest') or (Ext = '.pom') or (Ext = '.kml') or (Ext = '.gpx') or (Ext = '.config') or
-     (Ext = '.nuspec') or (Ext = '.props') or (Ext = '.targets') or (Ext = '.csproj') or
-     (Ext = '.vbproj') or (Ext = '.fsproj') or (Ext = '.vcxproj') or
-     (Ext = '.php') or (Ext = '.php3') or (Ext = '.php4') or (Ext = '.php5') or (Ext = '.php7') or
-     (Ext = '.php8') or (Ext = '.phtml') or (Ext = '.phps') or
-     (Ext = '.css') or (Ext = '.scss') or (Ext = '.sass') or (Ext = '.less') or (Ext = '.pcss') or
-     (Ext = '.js') or (Ext = '.jsx') or (Ext = '.ts') or (Ext = '.tsx') or (Ext = '.mjs') or
-     (Ext = '.cjs') or (Ext = '.json') or (Ext = '.json5') or (Ext = '.jsonc') or (Ext = '.map') or
-     (Ext = '.webmanifest') or
-     (Ext = '.sql') or (Ext = '.ddl') or (Ext = '.dml') or (Ext = '.bat') or (Ext = '.cmd') or
-     (Ext = '.btm') or (Ext = '.ps1') or (Ext = '.psm1') or (Ext = '.psd1') or
-     (Ext = '.ini') or (Ext = '.cfg') or (Ext = '.conf') or (Ext = '.inf') or (Ext = '.log') or
-     (Ext = '.properties') or (Ext = '.desktop') or (Ext = '.service') or (Ext = '.gitconfig') or
-     (Ext = '.toml') or (Ext = '.yaml') or (Ext = '.yml') or
-     (Ext = '.csv') or (Ext = '.tsv') or (Ext = '.diff') or (Ext = '.patch') or
-     (Ext = '.c') or (Ext = '.cpp') or (Ext = '.cc') or (Ext = '.cxx') or (Ext = '.h') or
-     (Ext = '.hpp') or (Ext = '.hxx') or (Ext = '.hh') or (Ext = '.cs') or (Ext = '.ino') or
-     (Ext = '.java') or (Ext = '.kt') or (Ext = '.kts') or (Ext = '.groovy') or (Ext = '.gradle') or
-     (Ext = '.go') or (Ext = '.rs') or (Ext = '.dart') or (Ext = '.zig') or (Ext = '.lua') or
-     (Ext = '.r') or (Ext = '.swift') or (Ext = '.sh') or (Ext = '.bash') or (Ext = '.zsh') or
-     (Ext = '.fish') or (Ext = '.env') or (Ext = '.pl') or (Ext = '.pm') or (Ext = '.cgi') or
-     (Ext = '.vb') or (Ext = '.vbs') or (Ext = '.bas') or (Ext = '.cls') or (Ext = '.frm') or
-     (Ext = '.vba') or (Ext = '.tex') or (Ext = '.ltx') or (Ext = '.sty') or (Ext = '.bib') or
-     (Ext = '.po') or (Ext = '.pot') then
-    Exit(True);
-
-  // 3. Fallback binary probe: check first 1KB for null bytes (#0)
-  Result := False;
-  try
-    FS := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
-    try
-      if (FS.Size > 0) and (FS.Size <= 50 * 1024 * 1024) then
-      begin
-        BytesRead := FS.Read(Buf[0], SizeOf(Buf));
-        if BytesRead > 0 then
-        begin
-          Result := True;
-          for i := 0 to BytesRead - 1 do
-          begin
-            if Buf[i] = 0 then
-            begin
-              Result := False;
-              Break;
-            end;
-          end;
-        end;
-      end;
-    finally
-      FS.Free;
-    end;
-  except
-    Result := False;
-  end;
+  // Delegate to AceCore's strict binary-safe text classifier
+  Result := IsFileLikelyText(APath);
 end;
 
 procedure TfrmPreview.btnOpenInNotepadClick(Sender: TObject);
@@ -575,6 +478,7 @@ var
   BgColor, PanelColor, HeaderBg, EditBg, TextColor, GutterBg: TColor;
 begin
   FDarkMode := ADark;
+  FThemeApplied := True;
 
   if ADark then
   begin
@@ -669,7 +573,7 @@ begin
     Result := ConvertEncodingToUTF8(Clean, Enc, Dummy);
 end;
 
-procedure TfrmPreview.ApplyHighlighterTheme(ADark: Boolean);
+procedure TfrmPreview.ApplySingleHighlighterTheme(AIndex: Integer; ADark: Boolean);
 var
   CommentCol, KeyCol, StringCol, NumberCol, SymbolCol, BracketCol, TagCol, AttrCol, ValCol: TColor;
   DiffAddCol, DiffDelCol, DiffModCol: TColor;
@@ -680,406 +584,426 @@ var
   begin
     if AHL = nil then Exit;
     for i := 0 to AHL.AttrCount - 1 do
-    begin
       AHL.Attribute[i].Background := clNone;
-    end;
   end;
 
 begin
   if ADark then
   begin
-    CommentCol := $0068AA68;  // Soft Sage Green
-    KeyCol     := $00569CD6;  // Bright Cyan / Sky Blue
-    StringCol  := $009CDCFE;  // Light Sky Blue / Cyan
-    NumberCol  := $0070DF90;  // Emerald Green
-    SymbolCol  := $00D4D4D4;  // Crisp Silver
-    BracketCol := $0050D0FF;  // Golden Yellow
-    TagCol     := $004EC9B0;  // Teal / Cyan
-    AttrCol    := $009CDCFE;  // Sky blue
-    ValCol     := $00CE9178;  // Warm peach
-    DiffAddCol := $0070DF90;  // Emerald Green
-    DiffDelCol := $007070FF;  // Coral Red
-    DiffModCol := $0050D0FF;  // Golden Amber
+    CommentCol := $0068AA68;
+    KeyCol     := $00569CD6;
+    StringCol  := $009CDCFE;
+    NumberCol  := $0070DF90;
+    SymbolCol  := $00D4D4D4;
+    BracketCol := $0050D0FF;
+    TagCol     := $004EC9B0;
+    AttrCol    := $009CDCFE;
+    ValCol     := $00CE9178;
+    DiffAddCol := $0070DF90;
+    DiffDelCol := $007070FF;
+    DiffModCol := $0050D0FF;
   end
   else
   begin
-    CommentCol := $00008000;  // Forest Green
-    KeyCol     := $00B00000;  // Royal Blue / Navy
-    StringCol  := $00007700;  // Clean Dark Green
-    NumberCol  := $000060C0;  // Amber / Dark Orange
-    SymbolCol  := $00202020;  // Dark Charcoal
-    BracketCol := $00800080;  // Vivid Purple
-    TagCol     := $00800000;  // Navy
-    AttrCol    := $00804000;  // Dark cyan
-    ValCol     := $00007700;  // Dark green
-    DiffAddCol := $00007700;  // Forest Green
-    DiffDelCol := $000000C0;  // Deep Red
-    DiffModCol := $000060C0;  // Dark Amber
+    CommentCol := $00008000;
+    KeyCol     := $00B00000;
+    StringCol  := $00007700;
+    NumberCol  := $000060C0;
+    SymbolCol  := $00202020;
+    BracketCol := $00800080;
+    TagCol     := $00800000;
+    AttrCol    := $00804000;
+    ValCol     := $00007700;
+    DiffAddCol := $00007700;
+    DiffDelCol := $000000C0;
+    DiffModCol := $000060C0;
   end;
 
-  // Clear any default opaque backgrounds across all highlighters
-  ResetHighlighterBackgrounds(FHighlighterPas);
-  ResetHighlighterBackgrounds(FHighlighterPython);
-  ResetHighlighterBackgrounds(FHighlighterJS);
-  ResetHighlighterBackgrounds(FHighlighterHTML);
-  ResetHighlighterBackgrounds(FHighlighterXML);
-  ResetHighlighterBackgrounds(FHighlighterCSS);
-  ResetHighlighterBackgrounds(FHighlighterPHP);
-  ResetHighlighterBackgrounds(FHighlighterCpp);
-  ResetHighlighterBackgrounds(FHighlighterJava);
-  ResetHighlighterBackgrounds(FHighlighterSQL);
-  ResetHighlighterBackgrounds(FHighlighterBat);
-  ResetHighlighterBackgrounds(FHighlighterIni);
-  ResetHighlighterBackgrounds(FHighlighterSh);
-  ResetHighlighterBackgrounds(FHighlighterPerl);
-  ResetHighlighterBackgrounds(FHighlighterVB);
-  ResetHighlighterBackgrounds(FHighlighterDiff);
-  ResetHighlighterBackgrounds(FHighlighterTeX);
-  ResetHighlighterBackgrounds(FHighlighterLFM);
-  ResetHighlighterBackgrounds(FHighlighterPo);
-  ResetHighlighterBackgrounds(FHighlighterMarkdown);
-
-  // 1. Pascal
-  FHighlighterPas.CommentAttri.Foreground := CommentCol;
-  FHighlighterPas.KeyAttri.Foreground := KeyCol;
-  FHighlighterPas.StringAttri.Foreground := StringCol;
-  FHighlighterPas.NumberAttri.Foreground := NumberCol;
-  FHighlighterPas.SymbolAttri.Foreground := SymbolCol;
-
-  // 2. Python
-  FHighlighterPython.CommentAttri.Foreground := CommentCol;
-  FHighlighterPython.KeyAttri.Foreground := KeyCol;
-  FHighlighterPython.NonKeyAttri.Foreground := TagCol;
-  FHighlighterPython.SystemAttri.Foreground := ValCol;
-  FHighlighterPython.StringAttri.Foreground := StringCol;
-  FHighlighterPython.DocStringAttri.Foreground := StringCol;
-  FHighlighterPython.NumberAttri.Foreground := NumberCol;
-  FHighlighterPython.HexAttri.Foreground := NumberCol;
-  FHighlighterPython.FloatAttri.Foreground := NumberCol;
-  FHighlighterPython.SymbolAttri.Foreground := SymbolCol;
-
-  // 3. JavaScript / JSON / TypeScript
-  FHighlighterJS.CommentAttri.Foreground := CommentCol;
-  FHighlighterJS.KeyAttri.Foreground := KeyCol;
-  FHighlighterJS.NonReservedKeyAttri.Foreground := TagCol;
-  FHighlighterJS.EventAttri.Foreground := ValCol;
-  FHighlighterJS.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterJS.StringAttri.Foreground := StringCol;
-  FHighlighterJS.NumberAttri.Foreground := NumberCol;
-  FHighlighterJS.SymbolAttri.Foreground := SymbolCol;
-  FHighlighterJS.BracketAttri.Foreground := BracketCol;
-
-  // 4. HTML
-  FHighlighterHTML.CommentAttri.Foreground := CommentCol;
-  FHighlighterHTML.KeyAttri.Foreground := TagCol;
-  FHighlighterHTML.UndefKeyAttri.Foreground := TagCol;
-  FHighlighterHTML.IdentifierAttri.Foreground := AttrCol;
-  FHighlighterHTML.ValueAttri.Foreground := ValCol;
-  FHighlighterHTML.TextAttri.Foreground := SymbolCol;
-  FHighlighterHTML.SymbolAttri.Foreground := SymbolCol;
-  FHighlighterHTML.AndAttri.Foreground := NumberCol;
-  FHighlighterHTML.DOCTYPEAttri.Foreground := KeyCol;
-  FHighlighterHTML.CDATAAttri.Foreground := ValCol;
-  FHighlighterHTML.ASPAttri.Foreground := ValCol;
-
-  // 5. XML / SVG
-  FHighlighterXML.CommentAttri.Foreground := CommentCol;
-  FHighlighterXML.ElementAttri.Foreground := TagCol;
-  FHighlighterXML.AttributeAttri.Foreground := AttrCol;
-  FHighlighterXML.AttributeValueAttri.Foreground := ValCol;
-  FHighlighterXML.NamespaceAttributeAttri.Foreground := AttrCol;
-  FHighlighterXML.NamespaceAttributeValueAttri.Foreground := ValCol;
-  FHighlighterXML.TextAttri.Foreground := SymbolCol;
-  FHighlighterXML.SymbolAttri.Foreground := SymbolCol;
-  FHighlighterXML.ProcessingInstructionAttri.Foreground := KeyCol;
-  FHighlighterXML.DocTypeAttri.Foreground := KeyCol;
-  FHighlighterXML.CDATAAttri.Foreground := ValCol;
-  FHighlighterXML.EntityRefAttri.Foreground := NumberCol;
-
-  // 6. CSS
-  FHighlighterCSS.CommentAttri.Foreground := CommentCol;
-  FHighlighterCSS.SelectorAttri.Foreground := TagCol;
-  FHighlighterCSS.KeyAttri.Foreground := KeyCol;
-  FHighlighterCSS.IdentifierAttri.Foreground := AttrCol;
-  FHighlighterCSS.MeasurementUnitAttri.Foreground := NumberCol;
-  FHighlighterCSS.StringAttri.Foreground := StringCol;
-  FHighlighterCSS.NumberAttri.Foreground := NumberCol;
-  FHighlighterCSS.SymbolAttri.Foreground := SymbolCol;
-
-  // 7. PHP
-  FHighlighterPHP.CommentAttri.Foreground := CommentCol;
-  FHighlighterPHP.KeyAttri.Foreground := KeyCol;
-  FHighlighterPHP.VariableAttri.Foreground := AttrCol;
-  FHighlighterPHP.IdentifierAttri.Foreground := TagCol;
-  FHighlighterPHP.StringAttri.Foreground := StringCol;
-  FHighlighterPHP.NumberAttri.Foreground := NumberCol;
-  FHighlighterPHP.SymbolAttri.Foreground := SymbolCol;
-
-  // 8. C / C++ / C#
-  FHighlighterCpp.CommentAttri.Foreground := CommentCol;
-  FHighlighterCpp.KeyAttri.Foreground := KeyCol;
-  FHighlighterCpp.StringAttri.Foreground := StringCol;
-  FHighlighterCpp.NumberAttri.Foreground := NumberCol;
-  FHighlighterCpp.DirecAttri.Foreground := TagCol;
-  FHighlighterCpp.SymbolAttri.Foreground := SymbolCol;
-
-  // 9. Java / Kotlin
-  FHighlighterJava.CommentAttri.Foreground := CommentCol;
-  FHighlighterJava.KeyAttri.Foreground := KeyCol;
-  FHighlighterJava.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterJava.StringAttri.Foreground := StringCol;
-  FHighlighterJava.NumberAttri.Foreground := NumberCol;
-  FHighlighterJava.SymbolAttri.Foreground := SymbolCol;
-
-  // 10. SQL
-  FHighlighterSQL.CommentAttri.Foreground := CommentCol;
-  FHighlighterSQL.KeyAttri.Foreground := KeyCol;
-  FHighlighterSQL.DataTypeAttri.Foreground := TagCol;
-  FHighlighterSQL.FunctionAttri.Foreground := TagCol;
-  FHighlighterSQL.TableNameAttri.Foreground := AttrCol;
-  FHighlighterSQL.VariableAttri.Foreground := AttrCol;
-  FHighlighterSQL.StringAttri.Foreground := StringCol;
-  FHighlighterSQL.NumberAttri.Foreground := NumberCol;
-  FHighlighterSQL.SymbolAttri.Foreground := SymbolCol;
-
-  // 11. Batch
-  FHighlighterBat.CommentAttri.Foreground := CommentCol;
-  FHighlighterBat.KeyAttri.Foreground := KeyCol;
-  FHighlighterBat.VariableAttri.Foreground := AttrCol;
-  FHighlighterBat.NumberAttri.Foreground := NumberCol;
-
-  // 12. INI / Config
-  FHighlighterIni.CommentAttri.Foreground := CommentCol;
-  FHighlighterIni.SectionAttri.Foreground := TagCol;
-  FHighlighterIni.KeyAttri.Foreground := AttrCol;
-  FHighlighterIni.StringAttri.Foreground := StringCol;
-  FHighlighterIni.NumberAttri.Foreground := NumberCol;
-  FHighlighterIni.SymbolAttri.Foreground := SymbolCol;
-
-  // 13. Unix Shell Script
-  FHighlighterSh.CommentAttri.Foreground := CommentCol;
-  FHighlighterSh.KeyAttri.Foreground := KeyCol;
-  FHighlighterSh.SecondKeyAttri.Foreground := KeyCol;
-  FHighlighterSh.VarAttri.Foreground := AttrCol;
-  FHighlighterSh.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterSh.StringAttri.Foreground := StringCol;
-  FHighlighterSh.NumberAttri.Foreground := NumberCol;
-  FHighlighterSh.SymbolAttri.Foreground := SymbolCol;
-
-  // 14. Perl
-  FHighlighterPerl.CommentAttri.Foreground := CommentCol;
-  FHighlighterPerl.KeyAttri.Foreground := KeyCol;
-  FHighlighterPerl.PragmaAttri.Foreground := TagCol;
-  FHighlighterPerl.VariableAttri.Foreground := AttrCol;
-  FHighlighterPerl.OperatorAttri.Foreground := SymbolCol;
-  FHighlighterPerl.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterPerl.StringAttri.Foreground := StringCol;
-  FHighlighterPerl.NumberAttri.Foreground := NumberCol;
-  FHighlighterPerl.SymbolAttri.Foreground := SymbolCol;
-
-  // 15. Visual Basic
-  FHighlighterVB.CommentAttri.Foreground := CommentCol;
-  FHighlighterVB.KeyAttri.Foreground := KeyCol;
-  FHighlighterVB.IdentifierAttri.Foreground := SymbolCol;
-  FHighlighterVB.StringAttri.Foreground := StringCol;
-  FHighlighterVB.NumberAttri.Foreground := NumberCol;
-  FHighlighterVB.SymbolAttri.Foreground := SymbolCol;
-
-  // 16. Diff / Patch
-  FHighlighterDiff.OrigFileAttri.Foreground := TagCol;
-  FHighlighterDiff.NewFileAttri.Foreground := TagCol;
-  FHighlighterDiff.ChunkMarkerAttri.Foreground := BracketCol;
-  FHighlighterDiff.ChunkNewAttri.Foreground := DiffAddCol;
-  FHighlighterDiff.ChunkOldAttri.Foreground := DiffDelCol;
-  FHighlighterDiff.ChunkMixedAttri.Foreground := DiffModCol;
-  FHighlighterDiff.LineAddedAttri.Foreground := DiffAddCol;
-  FHighlighterDiff.LineRemovedAttri.Foreground := DiffDelCol;
-  FHighlighterDiff.LineChangedAttri.Foreground := DiffModCol;
-  FHighlighterDiff.LineContextAttri.Foreground := SymbolCol;
-
-  // 17. TeX / LaTeX
-  FHighlighterTeX.CommentAttri.Foreground := CommentCol;
-  FHighlighterTeX.ControlSequenceAttri.Foreground := TagCol;
-  FHighlighterTeX.MathmodeAttri.Foreground := ValCol;
-  FHighlighterTeX.TextAttri.Foreground := SymbolCol;
-  FHighlighterTeX.BraceAttri.Foreground := BracketCol;
-  FHighlighterTeX.BracketAttri.Foreground := BracketCol;
-
-  // 18. LFM Form
-  FHighlighterLFM.CommentAttri.Foreground := CommentCol;
-  FHighlighterLFM.KeyAttri.Foreground := KeyCol;
-  FHighlighterLFM.IdentifierAttri.Foreground := TagCol;
-  FHighlighterLFM.StringAttri.Foreground := StringCol;
-  FHighlighterLFM.NumberAttri.Foreground := NumberCol;
-
-  // 19. PO Gettext
-  FHighlighterPo.CommentAttri.Foreground := CommentCol;
-  FHighlighterPo.KeyAttri.Foreground := KeyCol;
-  FHighlighterPo.TextAttri.Foreground := StringCol;
-
-  // 20. Markdown
-  FHighlighterMarkdown.HeaderAttri.Foreground := KeyCol;
-  FHighlighterMarkdown.HeaderAttri.Style := [fsBold];
-  FHighlighterMarkdown.CodeBlockAttri.Foreground := ValCol;
-  FHighlighterMarkdown.InlineCodeAttri.Foreground := ValCol;
-  FHighlighterMarkdown.BlockQuoteAttri.Foreground := SymbolCol;
-  FHighlighterMarkdown.BlockQuoteAttri.Style := [fsItalic];
-  FHighlighterMarkdown.ListAttri.Foreground := BracketCol;
-  FHighlighterMarkdown.ListAttri.Style := [fsBold];
-  if ADark then
-  begin
-    FHighlighterMarkdown.BoldAttri.Foreground := clWhite;
-    FHighlighterMarkdown.ItalicAttri.Foreground := StringCol;
-    FHighlighterMarkdown.LinkTextAttri.Foreground := TagCol;
-    FHighlighterMarkdown.LinkUrlAttri.Foreground := $00808080;
-  end
-  else
-  begin
-    FHighlighterMarkdown.BoldAttri.Foreground := clBlack;
-    FHighlighterMarkdown.ItalicAttri.Foreground := $00303030;
-    FHighlighterMarkdown.LinkTextAttri.Foreground := KeyCol;
-    FHighlighterMarkdown.LinkUrlAttri.Foreground := $00707070;
+  case AIndex of
+    1: if FHighlighterPas <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPas);
+      FHighlighterPas.CommentAttri.Foreground := CommentCol;
+      FHighlighterPas.KeyAttri.Foreground := KeyCol;
+      FHighlighterPas.StringAttri.Foreground := StringCol;
+      FHighlighterPas.NumberAttri.Foreground := NumberCol;
+      FHighlighterPas.SymbolAttri.Foreground := SymbolCol;
+    end;
+    2: if FHighlighterPython <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPython);
+      FHighlighterPython.CommentAttri.Foreground := CommentCol;
+      FHighlighterPython.KeyAttri.Foreground := KeyCol;
+      FHighlighterPython.NonKeyAttri.Foreground := TagCol;
+      FHighlighterPython.SystemAttri.Foreground := ValCol;
+      FHighlighterPython.StringAttri.Foreground := StringCol;
+      FHighlighterPython.DocStringAttri.Foreground := StringCol;
+      FHighlighterPython.NumberAttri.Foreground := NumberCol;
+      FHighlighterPython.HexAttri.Foreground := NumberCol;
+      FHighlighterPython.FloatAttri.Foreground := NumberCol;
+      FHighlighterPython.SymbolAttri.Foreground := SymbolCol;
+    end;
+    3: if FHighlighterJS <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterJS);
+      FHighlighterJS.CommentAttri.Foreground := CommentCol;
+      FHighlighterJS.KeyAttri.Foreground := KeyCol;
+      FHighlighterJS.NonReservedKeyAttri.Foreground := TagCol;
+      FHighlighterJS.EventAttri.Foreground := ValCol;
+      FHighlighterJS.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterJS.StringAttri.Foreground := StringCol;
+      FHighlighterJS.NumberAttri.Foreground := NumberCol;
+      FHighlighterJS.SymbolAttri.Foreground := SymbolCol;
+      FHighlighterJS.BracketAttri.Foreground := BracketCol;
+    end;
+    4: if FHighlighterHTML <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterHTML);
+      FHighlighterHTML.CommentAttri.Foreground := CommentCol;
+      FHighlighterHTML.KeyAttri.Foreground := TagCol;
+      FHighlighterHTML.UndefKeyAttri.Foreground := TagCol;
+      FHighlighterHTML.IdentifierAttri.Foreground := AttrCol;
+      FHighlighterHTML.ValueAttri.Foreground := ValCol;
+      FHighlighterHTML.TextAttri.Foreground := SymbolCol;
+      FHighlighterHTML.SymbolAttri.Foreground := SymbolCol;
+      FHighlighterHTML.AndAttri.Foreground := NumberCol;
+      FHighlighterHTML.DOCTYPEAttri.Foreground := KeyCol;
+      FHighlighterHTML.CDATAAttri.Foreground := ValCol;
+      FHighlighterHTML.ASPAttri.Foreground := ValCol;
+    end;
+    5: if FHighlighterXML <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterXML);
+      FHighlighterXML.CommentAttri.Foreground := CommentCol;
+      FHighlighterXML.ElementAttri.Foreground := TagCol;
+      FHighlighterXML.AttributeAttri.Foreground := AttrCol;
+      FHighlighterXML.AttributeValueAttri.Foreground := ValCol;
+      FHighlighterXML.NamespaceAttributeAttri.Foreground := AttrCol;
+      FHighlighterXML.NamespaceAttributeValueAttri.Foreground := ValCol;
+      FHighlighterXML.TextAttri.Foreground := SymbolCol;
+      FHighlighterXML.SymbolAttri.Foreground := SymbolCol;
+      FHighlighterXML.ProcessingInstructionAttri.Foreground := KeyCol;
+      FHighlighterXML.DocTypeAttri.Foreground := KeyCol;
+      FHighlighterXML.CDATAAttri.Foreground := ValCol;
+      FHighlighterXML.EntityRefAttri.Foreground := NumberCol;
+    end;
+    6: if FHighlighterCSS <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterCSS);
+      FHighlighterCSS.CommentAttri.Foreground := CommentCol;
+      FHighlighterCSS.SelectorAttri.Foreground := TagCol;
+      FHighlighterCSS.KeyAttri.Foreground := KeyCol;
+      FHighlighterCSS.IdentifierAttri.Foreground := AttrCol;
+      FHighlighterCSS.MeasurementUnitAttri.Foreground := NumberCol;
+      FHighlighterCSS.StringAttri.Foreground := StringCol;
+      FHighlighterCSS.NumberAttri.Foreground := NumberCol;
+      FHighlighterCSS.SymbolAttri.Foreground := SymbolCol;
+    end;
+    7: if FHighlighterPHP <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPHP);
+      FHighlighterPHP.CommentAttri.Foreground := CommentCol;
+      FHighlighterPHP.KeyAttri.Foreground := KeyCol;
+      FHighlighterPHP.VariableAttri.Foreground := AttrCol;
+      FHighlighterPHP.IdentifierAttri.Foreground := TagCol;
+      FHighlighterPHP.StringAttri.Foreground := StringCol;
+      FHighlighterPHP.NumberAttri.Foreground := NumberCol;
+      FHighlighterPHP.SymbolAttri.Foreground := SymbolCol;
+    end;
+    8: if FHighlighterCpp <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterCpp);
+      FHighlighterCpp.CommentAttri.Foreground := CommentCol;
+      FHighlighterCpp.KeyAttri.Foreground := KeyCol;
+      FHighlighterCpp.StringAttri.Foreground := StringCol;
+      FHighlighterCpp.NumberAttri.Foreground := NumberCol;
+      FHighlighterCpp.DirecAttri.Foreground := TagCol;
+      FHighlighterCpp.SymbolAttri.Foreground := SymbolCol;
+    end;
+    9: if FHighlighterJava <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterJava);
+      FHighlighterJava.CommentAttri.Foreground := CommentCol;
+      FHighlighterJava.KeyAttri.Foreground := KeyCol;
+      FHighlighterJava.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterJava.StringAttri.Foreground := StringCol;
+      FHighlighterJava.NumberAttri.Foreground := NumberCol;
+      FHighlighterJava.SymbolAttri.Foreground := SymbolCol;
+    end;
+    10: if FHighlighterSQL <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterSQL);
+      FHighlighterSQL.CommentAttri.Foreground := CommentCol;
+      FHighlighterSQL.KeyAttri.Foreground := KeyCol;
+      FHighlighterSQL.DataTypeAttri.Foreground := TagCol;
+      FHighlighterSQL.FunctionAttri.Foreground := TagCol;
+      FHighlighterSQL.TableNameAttri.Foreground := AttrCol;
+      FHighlighterSQL.VariableAttri.Foreground := AttrCol;
+      FHighlighterSQL.StringAttri.Foreground := StringCol;
+      FHighlighterSQL.NumberAttri.Foreground := NumberCol;
+      FHighlighterSQL.SymbolAttri.Foreground := SymbolCol;
+    end;
+    11: if FHighlighterBat <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterBat);
+      FHighlighterBat.CommentAttri.Foreground := CommentCol;
+      FHighlighterBat.KeyAttri.Foreground := KeyCol;
+      FHighlighterBat.VariableAttri.Foreground := AttrCol;
+      FHighlighterBat.NumberAttri.Foreground := NumberCol;
+    end;
+    12: if FHighlighterIni <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterIni);
+      FHighlighterIni.CommentAttri.Foreground := CommentCol;
+      FHighlighterIni.SectionAttri.Foreground := TagCol;
+      FHighlighterIni.KeyAttri.Foreground := AttrCol;
+      FHighlighterIni.StringAttri.Foreground := StringCol;
+      FHighlighterIni.NumberAttri.Foreground := NumberCol;
+      FHighlighterIni.SymbolAttri.Foreground := SymbolCol;
+    end;
+    13: if FHighlighterSh <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterSh);
+      FHighlighterSh.CommentAttri.Foreground := CommentCol;
+      FHighlighterSh.KeyAttri.Foreground := KeyCol;
+      FHighlighterSh.SecondKeyAttri.Foreground := KeyCol;
+      FHighlighterSh.VarAttri.Foreground := AttrCol;
+      FHighlighterSh.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterSh.StringAttri.Foreground := StringCol;
+      FHighlighterSh.NumberAttri.Foreground := NumberCol;
+      FHighlighterSh.SymbolAttri.Foreground := SymbolCol;
+    end;
+    14: if FHighlighterPerl <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPerl);
+      FHighlighterPerl.CommentAttri.Foreground := CommentCol;
+      FHighlighterPerl.KeyAttri.Foreground := KeyCol;
+      FHighlighterPerl.PragmaAttri.Foreground := TagCol;
+      FHighlighterPerl.VariableAttri.Foreground := AttrCol;
+      FHighlighterPerl.OperatorAttri.Foreground := SymbolCol;
+      FHighlighterPerl.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterPerl.StringAttri.Foreground := StringCol;
+      FHighlighterPerl.NumberAttri.Foreground := NumberCol;
+      FHighlighterPerl.SymbolAttri.Foreground := SymbolCol;
+    end;
+    15: if FHighlighterVB <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterVB);
+      FHighlighterVB.CommentAttri.Foreground := CommentCol;
+      FHighlighterVB.KeyAttri.Foreground := KeyCol;
+      FHighlighterVB.IdentifierAttri.Foreground := SymbolCol;
+      FHighlighterVB.StringAttri.Foreground := StringCol;
+      FHighlighterVB.NumberAttri.Foreground := NumberCol;
+      FHighlighterVB.SymbolAttri.Foreground := SymbolCol;
+    end;
+    16: if FHighlighterDiff <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterDiff);
+      FHighlighterDiff.OrigFileAttri.Foreground := TagCol;
+      FHighlighterDiff.NewFileAttri.Foreground := TagCol;
+      FHighlighterDiff.ChunkMarkerAttri.Foreground := BracketCol;
+      FHighlighterDiff.ChunkNewAttri.Foreground := DiffAddCol;
+      FHighlighterDiff.ChunkOldAttri.Foreground := DiffDelCol;
+      FHighlighterDiff.ChunkMixedAttri.Foreground := DiffModCol;
+      FHighlighterDiff.LineAddedAttri.Foreground := DiffAddCol;
+      FHighlighterDiff.LineRemovedAttri.Foreground := DiffDelCol;
+      FHighlighterDiff.LineChangedAttri.Foreground := DiffModCol;
+      FHighlighterDiff.LineContextAttri.Foreground := SymbolCol;
+    end;
+    17: if FHighlighterTeX <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterTeX);
+      FHighlighterTeX.CommentAttri.Foreground := CommentCol;
+      FHighlighterTeX.ControlSequenceAttri.Foreground := TagCol;
+      FHighlighterTeX.MathmodeAttri.Foreground := ValCol;
+      FHighlighterTeX.TextAttri.Foreground := SymbolCol;
+      FHighlighterTeX.BraceAttri.Foreground := BracketCol;
+      FHighlighterTeX.BracketAttri.Foreground := BracketCol;
+    end;
+    18: if FHighlighterLFM <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterLFM);
+      FHighlighterLFM.CommentAttri.Foreground := CommentCol;
+      FHighlighterLFM.KeyAttri.Foreground := KeyCol;
+      FHighlighterLFM.IdentifierAttri.Foreground := TagCol;
+      FHighlighterLFM.StringAttri.Foreground := StringCol;
+      FHighlighterLFM.NumberAttri.Foreground := NumberCol;
+    end;
+    19: if FHighlighterPo <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterPo);
+      FHighlighterPo.CommentAttri.Foreground := CommentCol;
+      FHighlighterPo.KeyAttri.Foreground := KeyCol;
+      FHighlighterPo.TextAttri.Foreground := StringCol;
+    end;
+    20: if FHighlighterMarkdown <> nil then
+    begin
+      ResetHighlighterBackgrounds(FHighlighterMarkdown);
+      FHighlighterMarkdown.HeaderAttri.Foreground := KeyCol;
+      FHighlighterMarkdown.HeaderAttri.Style := [fsBold];
+      FHighlighterMarkdown.CodeBlockAttri.Foreground := ValCol;
+      FHighlighterMarkdown.InlineCodeAttri.Foreground := ValCol;
+      FHighlighterMarkdown.BlockQuoteAttri.Foreground := SymbolCol;
+      FHighlighterMarkdown.BlockQuoteAttri.Style := [fsItalic];
+      FHighlighterMarkdown.ListAttri.Foreground := BracketCol;
+      FHighlighterMarkdown.ListAttri.Style := [fsBold];
+      if ADark then
+      begin
+        FHighlighterMarkdown.BoldAttri.Foreground := clWhite;
+        FHighlighterMarkdown.ItalicAttri.Foreground := StringCol;
+        FHighlighterMarkdown.LinkTextAttri.Foreground := TagCol;
+        FHighlighterMarkdown.LinkUrlAttri.Foreground := $00808080;
+      end
+      else
+      begin
+        FHighlighterMarkdown.BoldAttri.Foreground := clBlack;
+        FHighlighterMarkdown.ItalicAttri.Foreground := $00303030;
+        FHighlighterMarkdown.LinkTextAttri.Foreground := KeyCol;
+        FHighlighterMarkdown.LinkUrlAttri.Foreground := $00707070;
+      end;
+      FHighlighterMarkdown.BoldAttri.Style := [fsBold];
+      FHighlighterMarkdown.ItalicAttri.Style := [fsItalic];
+      FHighlighterMarkdown.LinkTextAttri.Style := [fsUnderline];
+      FHighlighterMarkdown.RuleAttri.Foreground := CommentCol;
+      FHighlighterMarkdown.TagAttri.Foreground := TagCol;
+      FHighlighterMarkdown.CommentAttri.Foreground := CommentCol;
+      FHighlighterMarkdown.CommentAttri.Style := [fsItalic];
+      FHighlighterMarkdown.TextAttri.Foreground := SymbolCol;
+    end;
   end;
-  FHighlighterMarkdown.BoldAttri.Style := [fsBold];
-  FHighlighterMarkdown.ItalicAttri.Style := [fsItalic];
-  FHighlighterMarkdown.LinkTextAttri.Style := [fsUnderline];
-  FHighlighterMarkdown.RuleAttri.Foreground := CommentCol;
-  FHighlighterMarkdown.TagAttri.Foreground := TagCol;
-  FHighlighterMarkdown.CommentAttri.Foreground := CommentCol;
-  FHighlighterMarkdown.CommentAttri.Style := [fsItalic];
-  FHighlighterMarkdown.TextAttri.Foreground := SymbolCol;
+end;
+
+function TfrmPreview.GetOrCreateHighlighter(AIndex: Integer): TSynCustomHighlighter;
+begin
+  Result := nil;
+  case AIndex of
+    1: begin if FHighlighterPas = nil then begin FHighlighterPas := TSynPasSyn.Create(Self); ApplySingleHighlighterTheme(1, FDarkMode); end; Result := FHighlighterPas; end;
+    2: begin if FHighlighterPython = nil then begin FHighlighterPython := TSynPythonSyn.Create(Self); ApplySingleHighlighterTheme(2, FDarkMode); end; Result := FHighlighterPython; end;
+    3: begin if FHighlighterJS = nil then begin FHighlighterJS := TSynJScriptSyn.Create(Self); ApplySingleHighlighterTheme(3, FDarkMode); end; Result := FHighlighterJS; end;
+    4: begin if FHighlighterHTML = nil then begin FHighlighterHTML := TSynHTMLSyn.Create(Self); ApplySingleHighlighterTheme(4, FDarkMode); end; Result := FHighlighterHTML; end;
+    5: begin if FHighlighterXML = nil then begin FHighlighterXML := TSynXMLSyn.Create(Self); ApplySingleHighlighterTheme(5, FDarkMode); end; Result := FHighlighterXML; end;
+    6: begin if FHighlighterCSS = nil then begin FHighlighterCSS := TSynCssSyn.Create(Self); ApplySingleHighlighterTheme(6, FDarkMode); end; Result := FHighlighterCSS; end;
+    7: begin if FHighlighterPHP = nil then begin FHighlighterPHP := TSynPHPSyn.Create(Self); ApplySingleHighlighterTheme(7, FDarkMode); end; Result := FHighlighterPHP; end;
+    8: begin if FHighlighterCpp = nil then begin FHighlighterCpp := TSynCppSyn.Create(Self); ApplySingleHighlighterTheme(8, FDarkMode); end; Result := FHighlighterCpp; end;
+    9: begin if FHighlighterJava = nil then begin FHighlighterJava := TSynJavaSyn.Create(Self); ApplySingleHighlighterTheme(9, FDarkMode); end; Result := FHighlighterJava; end;
+    10: begin if FHighlighterSQL = nil then begin FHighlighterSQL := TSynSQLSyn.Create(Self); ApplySingleHighlighterTheme(10, FDarkMode); end; Result := FHighlighterSQL; end;
+    11: begin if FHighlighterBat = nil then begin FHighlighterBat := TSynBatSyn.Create(Self); ApplySingleHighlighterTheme(11, FDarkMode); end; Result := FHighlighterBat; end;
+    12: begin if FHighlighterIni = nil then begin FHighlighterIni := TSynIniSyn.Create(Self); ApplySingleHighlighterTheme(12, FDarkMode); end; Result := FHighlighterIni; end;
+    13: begin if FHighlighterSh = nil then begin FHighlighterSh := TSynUNIXShellScriptSyn.Create(Self); ApplySingleHighlighterTheme(13, FDarkMode); end; Result := FHighlighterSh; end;
+    14: begin if FHighlighterPerl = nil then begin FHighlighterPerl := TSynPerlSyn.Create(Self); ApplySingleHighlighterTheme(14, FDarkMode); end; Result := FHighlighterPerl; end;
+    15: begin if FHighlighterVB = nil then begin FHighlighterVB := TSynVBSyn.Create(Self); ApplySingleHighlighterTheme(15, FDarkMode); end; Result := FHighlighterVB; end;
+    16: begin if FHighlighterDiff = nil then begin FHighlighterDiff := TSynDiffSyn.Create(Self); ApplySingleHighlighterTheme(16, FDarkMode); end; Result := FHighlighterDiff; end;
+    17: begin if FHighlighterTeX = nil then begin FHighlighterTeX := TSynTeXSyn.Create(Self); ApplySingleHighlighterTheme(17, FDarkMode); end; Result := FHighlighterTeX; end;
+    18: begin if FHighlighterLFM = nil then begin FHighlighterLFM := TSynLFMSyn.Create(Self); ApplySingleHighlighterTheme(18, FDarkMode); end; Result := FHighlighterLFM; end;
+    19: begin if FHighlighterPo = nil then begin FHighlighterPo := TSynPoSyn.Create(Self); ApplySingleHighlighterTheme(19, FDarkMode); end; Result := FHighlighterPo; end;
+    20: begin if FHighlighterMarkdown = nil then begin FHighlighterMarkdown := TSynMarkdownSyn.Create(Self); ApplySingleHighlighterTheme(20, FDarkMode); end; Result := FHighlighterMarkdown; end;
+  end;
+end;
+
+procedure TfrmPreview.ApplyHighlighterTheme(ADark: Boolean);
+var
+  i: Integer;
+begin
+  for i := 1 to 20 do
+    ApplySingleHighlighterTheme(i, ADark);
 end;
 
 procedure TfrmPreview.AutoDetectHighlighter(const AFileName: string);
 var
   Ext, BaseName: string;
+  Idx: Integer;
 begin
   Ext := LowerCase(ExtractFileExt(AFileName));
   BaseName := LowerCase(ExtractFileName(AFileName));
+  Idx := 0;
 
   // Special extensionless or dot-files
   if (BaseName = 'dockerfile') or (BaseName = 'makefile') or (BaseName = 'gnumakefile') then
-    synPreview.Highlighter := FHighlighterSh
+    Idx := 13
   else if (BaseName = '.gitignore') or (BaseName = '.gitattributes') or (BaseName = '.gitmodules') or
           (BaseName = '.editorconfig') then
-    synPreview.Highlighter := FHighlighterIni
+    Idx := 12
   else if (BaseName = '.env') or (Pos('.env.', BaseName) = 1) or (BaseName = '.bashrc') or
           (BaseName = '.bash_profile') or (BaseName = '.zshrc') or (BaseName = '.profile') then
-    synPreview.Highlighter := FHighlighterSh
-
-  // 1. Pascal / Delphi / Free Pascal
+    Idx := 13
   else if (Ext = '.pas') or (Ext = '.pp') or (Ext = '.p') or (Ext = '.inc') or
           (Ext = '.lpr') or (Ext = '.dpr') or (Ext = '.dpk') then
-    synPreview.Highlighter := FHighlighterPas
-
-  // 2. Python
+    Idx := 1
   else if (Ext = '.py') or (Ext = '.pyw') or (Ext = '.pyi') or (Ext = '.pyx') or
           (Ext = '.pxd') or (Ext = '.tac') or (Ext = '.wsgi') then
-    synPreview.Highlighter := FHighlighterPython
-
-  // 3. JavaScript / TypeScript / JSON
+    Idx := 2
   else if (Ext = '.js') or (Ext = '.jsx') or (Ext = '.ts') or (Ext = '.tsx') or
           (Ext = '.mjs') or (Ext = '.cjs') or (Ext = '.json') or (Ext = '.json5') or
           (Ext = '.jsonc') or (Ext = '.map') or (Ext = '.webmanifest') then
-    synPreview.Highlighter := FHighlighterJS
-
-  // 4. HTML & Web Templates
+    Idx := 3
   else if (Ext = '.html') or (Ext = '.htm') or (Ext = '.xhtml') or (Ext = '.shtml') or
           (Ext = '.asp') or (Ext = '.jsp') or (Ext = '.vue') or (Ext = '.svelte') or
           (Ext = '.twig') then
-    synPreview.Highlighter := FHighlighterHTML
-
-  // 5. XML / SVG
+    Idx := 4
   else if (Ext = '.xml') or (Ext = '.svg') or (Ext = '.xaml') or (Ext = '.plist') or
           (Ext = '.rss') or (Ext = '.atom') or (Ext = '.xsd') or (Ext = '.xsl') or
           (Ext = '.xslt') or (Ext = '.resx') or (Ext = '.manifest') or (Ext = '.pom') or
           (Ext = '.kml') or (Ext = '.gpx') or (Ext = '.config') or (Ext = '.nuspec') or
           (Ext = '.props') or (Ext = '.targets') or (Ext = '.wxs') or (Ext = '.wxi') or
-          (Ext = '.csproj') or (Ext = '.vbproj') or (Ext = '.fsproj') or (Ext = '.vcxproj') then
-    synPreview.Highlighter := FHighlighterXML
-
-  // 6. CSS & Stylesheets
+          (Ext = '.csproj') or (Ext = '.vbproj') or (Ext = '.fsproj') or (Ext = '.vcxproj') or
+          (Ext = '.lpi') or (Ext = '.lps') then
+    Idx := 5
   else if (Ext = '.css') or (Ext = '.scss') or (Ext = '.sass') or (Ext = '.less') or (Ext = '.pcss') then
-    synPreview.Highlighter := FHighlighterCSS
-
-  // 7. PHP
+    Idx := 6
   else if (Ext = '.php') or (Ext = '.php3') or (Ext = '.php4') or (Ext = '.php5') or
           (Ext = '.php7') or (Ext = '.php8') or (Ext = '.phtml') or (Ext = '.phps') then
-    synPreview.Highlighter := FHighlighterPHP
-
-  // 8. C / C++ / C#
+    Idx := 7
   else if (Ext = '.c') or (Ext = '.cpp') or (Ext = '.cc') or (Ext = '.cxx') or
           (Ext = '.h') or (Ext = '.hpp') or (Ext = '.hxx') or (Ext = '.hh') or
           (Ext = '.cs') or (Ext = '.ino') or (Ext = '.cu') or (Ext = '.cuh') or
-          (Ext = '.m') or (Ext = '.mm') or (Ext = '.idl') then
-    synPreview.Highlighter := FHighlighterCpp
-
-  // 9. Java & Kotlin / JVM
+          (Ext = '.m') or (Ext = '.mm') or (Ext = '.idl') or (Ext = '.go') or (Ext = '.rs') then
+    Idx := 8
   else if (Ext = '.java') or (Ext = '.kt') or (Ext = '.kts') or (Ext = '.groovy') or (Ext = '.gradle') then
-    synPreview.Highlighter := FHighlighterJava
-
-  // 10. SQL & Databases
+    Idx := 9
   else if (Ext = '.sql') or (Ext = '.ddl') or (Ext = '.dml') or (Ext = '.pgsql') or
-          (Ext = '.plsql') or (Ext = '.sqlite') or (Ext = '.cql') then
-    synPreview.Highlighter := FHighlighterSQL
-
-  // 11. Batch / Windows Command
+          (Ext = '.plsql') or (Ext = '.cql') then
+    Idx := 10
   else if (Ext = '.bat') or (Ext = '.cmd') or (Ext = '.btm') then
-    synPreview.Highlighter := FHighlighterBat
-
-  // 12. INI & Config / YAML / TOML
+    Idx := 11
   else if (Ext = '.ini') or (Ext = '.cfg') or (Ext = '.conf') or (Ext = '.inf') or
           (Ext = '.properties') or (Ext = '.desktop') or (Ext = '.service') or
           (Ext = '.gitconfig') or (Ext = '.toml') or (Ext = '.yaml') or (Ext = '.yml') then
-    synPreview.Highlighter := FHighlighterIni
-
-  // 13. Unix Shell Script / Bash / Zsh
+    Idx := 12
   else if (Ext = '.sh') or (Ext = '.bash') or (Ext = '.zsh') or (Ext = '.ksh') or
-          (Ext = '.csh') or (Ext = '.tcsh') or (Ext = '.fish') then
-    synPreview.Highlighter := FHighlighterSh
-
-  // 14. Perl
+          (Ext = '.csh') or (Ext = '.tcsh') or (Ext = '.fish') or
+          (Ext = '.ps1') or (Ext = '.psm1') or (Ext = '.psd1') then
+    Idx := 13
   else if (Ext = '.pl') or (Ext = '.pm') or (Ext = '.t') or (Ext = '.pod') or (Ext = '.cgi') then
-    synPreview.Highlighter := FHighlighterPerl
-
-  // 15. Visual Basic / VBScript
+    Idx := 14
   else if (Ext = '.vb') or (Ext = '.vbs') or (Ext = '.bas') or (Ext = '.cls') or
           (Ext = '.frm') or (Ext = '.vba') then
-    synPreview.Highlighter := FHighlighterVB
-
-  // 16. Diff & Patch
+    Idx := 15
   else if (Ext = '.diff') or (Ext = '.patch') then
-    synPreview.Highlighter := FHighlighterDiff
-
-  // 17. TeX & LaTeX
-  else if (Ext = '.tex') or (Ext = '.ltx') or (Ext = '.sty') or (Ext = '.cls') or
+    Idx := 16
+  else if (Ext = '.tex') or (Ext = '.ltx') or (Ext = '.sty') or
           (Ext = '.bib') or (Ext = '.dtx') or (Ext = '.ins') then
-    synPreview.Highlighter := FHighlighterTeX
-
-  // 18. Form (LFM / DFM)
+    Idx := 17
   else if (Ext = '.lfm') or (Ext = '.dfm') or (Ext = '.fmx') then
-    synPreview.Highlighter := FHighlighterLFM
-
-  // 19. PO Gettext
+    Idx := 18
   else if (Ext = '.po') or (Ext = '.pot') then
-    synPreview.Highlighter := FHighlighterPo
-
-  // 20. Markdown
+    Idx := 19
   else if (Ext = '.md') or (Ext = '.markdown') or (Ext = '.mdown') or (Ext = '.mkd') or
           (Ext = '.mkdn') or (Ext = '.mdwn') or (Ext = '.mdtxt') or (Ext = '.mdtext') then
-    synPreview.Highlighter := FHighlighterMarkdown
+    Idx := 20;
 
-  else
-    synPreview.Highlighter := nil;
+  synPreview.Highlighter := GetOrCreateHighlighter(Idx);
 end;
 
-procedure TfrmPreview.LoadPreviewLines(const AFilePath: string; Lines: TStrings; MaxLines: Integer);
+function TfrmPreview.LoadPreviewLines(const AFilePath: string; Lines: TStrings; MaxLines: Integer): Boolean;
+const
+  MAX_PREVIEW_BYTES = 128 * 1024; // Read at most 128 KB so huge files preview instantaneously
 var
   FS: TFileStream;
   SL: TStringList;
   RawBytes, CleanStr: string;
-  i: Integer;
+  ToRead, BytesRead, i: Integer;
 begin
+  Result := False;
   Lines.BeginUpdate;
   try
     Lines.Clear;
@@ -1087,15 +1011,30 @@ begin
     try
       FS := TFileStream.Create(AFilePath, fmOpenRead or fmShareDenyNone);
       try
-        SetLength(RawBytes, FS.Size);
-        if FS.Size > 0 then
-          FS.ReadBuffer(RawBytes[1], FS.Size);
+        if FS.Size > MAX_PREVIEW_BYTES then
+        begin
+          ToRead := MAX_PREVIEW_BYTES;
+          Result := True;
+        end
+        else
+          ToRead := Integer(FS.Size);
+
+        SetLength(RawBytes, ToRead);
+        if ToRead > 0 then
+        begin
+          BytesRead := FS.Read(RawBytes[1], ToRead);
+          if BytesRead < ToRead then
+            SetLength(RawBytes, BytesRead);
+        end;
       finally
         FS.Free;
       end;
 
       CleanStr := ConvertToUTF8(RawBytes);
       SL.Text := CleanStr;
+
+      if SL.Count > MaxLines then
+        Result := True;
 
       for i := 0 to SL.Count - 1 do
       begin
@@ -1126,22 +1065,38 @@ begin
   lblInfoModified.Caption := 'Modified: ' + ADateStr;
 
   // Load Windows Shell Icon
+  imgIcon.Picture.Clear;
   {$IFDEF WINDOWS}
   FillChar(ShInfo, SizeOf(ShInfo), 0);
   if SHGetFileInfo(PChar(AFilePath), 0, ShInfo, SizeOf(ShInfo), SHGFI_ICON or SHGFI_LARGEICON) <> 0 then
-  begin
     imgIcon.Picture.Icon.Handle := ShInfo.hIcon;
-  end;
   {$ENDIF}
 
-  lblHexTitle.Caption := 'No preview available for this file type.';
+  if IsKnownBinaryExtension(AFilePath) then
+    lblHexTitle.Caption := 'Binary file — preview skipped. Click "Open File" to launch its associated app.'
+  else
+    lblHexTitle.Caption := 'No preview available for this file type.';
   memHex.Text := '';
+  memHex.Visible := False;
+end;
+
+procedure TfrmPreview.ShowNoActivate;
+begin
+  if Visible then Exit;
+  {$IFDEF WINDOWS}
+  HandleNeeded;
+  // Show without stealing keyboard focus from Explorer / Search lists
+  ShowWindow(Handle, SW_SHOWNOACTIVATE);
+  Visible := True;
+  {$ELSE}
+  Show;
+  {$ENDIF}
 end;
 
 procedure TfrmPreview.ShowFile(const APath: string; const AName, ASizeStr, ADateStr, ATypeStr: string;
   ASizeBytes: Int64; ADarkMode: Boolean);
 var
-  Ext: string;
+  IsText, Truncated: Boolean;
 begin
   // Guard against duplicate loads if this file is already displayed
   if (FCurrentPath = APath) and Visible then
@@ -1149,8 +1104,8 @@ begin
 
   FCurrentPath := APath;
 
-  // Only re-apply DWM / colors if the theme actually changed
-  if FDarkMode <> ADarkMode then
+  // Apply theme on first display or when the theme changed
+  if (not FThemeApplied) or (FDarkMode <> ADarkMode) then
     ApplyTheme(ADarkMode);
 
   lblFileName.Caption := AName;
@@ -1172,19 +1127,13 @@ begin
     end;
   end;
 
-  // Text files open in the Notepad tab; everything else opens in its associated program
-  btnOpenInNotepad.Visible := FileExists(APath);
-  btnOpenInNotepad.Enabled := btnOpenInNotepad.Visible;
-  if IsTextFile(APath) then
-    btnOpenInNotepad.Caption := 'Open in Editor'
-  else
-    btnOpenInNotepad.Caption := 'Open File';
-
   // Release any previously open PDF before switching files
   ClosePdf;
 
   if not FileExists(APath) then
   begin
+    btnOpenInNotepad.Visible := False;
+    btnOpenInNotepad.Enabled := False;
     pnlImage.Visible := False;
     synPreview.Visible := False;
     pnlInfo.Visible := True;
@@ -1194,23 +1143,25 @@ begin
     lblInfoModified.Caption := '';
     lblHexTitle.Caption := '';
     memHex.Text := '';
+    memHex.Visible := False;
     Exit;
   end;
 
-  Ext := LowerCase(ExtractFileExt(APath));
+  btnOpenInNotepad.Visible := True;
+  btnOpenInNotepad.Enabled := True;
 
   // 1. PDF Document Preview
   if IsPdfFile(APath) then
   begin
+    btnOpenInNotepad.Caption := 'Open File';
     ShowPdf(APath, AName, ASizeStr, ADateStr, ATypeStr, ASizeBytes);
     Exit;
   end;
 
   // 2. Image Preview
-  if (Ext = '.png') or (Ext = '.jpg') or (Ext = '.jpeg') or (Ext = '.bmp') or
-     (Ext = '.ico') or (Ext = '.gif') or (Ext = '.jfif') or (Ext = '.tif') or
-     (Ext = '.tiff') or (Ext = '.xpm') then
+  if IsKnownImageExtension(APath) then
   begin
+    btnOpenInNotepad.Caption := 'Open File';
     try
       imgPreview.Picture.Clear;
       imgPreview.Picture.LoadFromFile(APath);
@@ -1227,12 +1178,17 @@ begin
     Exit;
   end;
 
-  // 3. Text, Code, Scripts, Markdown Preview
-  if IsTextFile(APath) then
+  // 3. Text, Code, Scripts, Markdown Preview (strict binary-safe probe)
+  IsText := IsTextFile(APath);
+  if IsText then
   begin
+    btnOpenInNotepad.Caption := 'Open in Editor';
     try
       AutoDetectHighlighter(APath);
-      LoadPreviewLines(APath, synPreview.Lines, 300);
+      Truncated := LoadPreviewLines(APath, synPreview.Lines, 300);
+      if Truncated then
+        lblFileMeta.Caption := Format('%s | %s | %s (first 300 lines)', [ATypeStr, ASizeStr, ADateStr]);
+      synPreview.TopLine := 1;
       synPreview.Invalidate;
       pnlImage.Visible := False;
       synPreview.Visible := True;
@@ -1243,7 +1199,8 @@ begin
     Exit;
   end;
 
-  // 4. Fallback for any unknown format
+  // 4. Binary / unknown format -> clean Info Card (never renders binary garbage)
+  btnOpenInNotepad.Caption := 'Open File';
   ShowInfoCard(APath, AName, ASizeStr, ADateStr, ATypeStr, ASizeBytes);
 end;
 

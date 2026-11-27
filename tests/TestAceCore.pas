@@ -89,6 +89,30 @@ type
     procedure TestShortenPathRespectsMax;
   end;
 
+  TTestBinaryDetection = class(TTestCase)
+  published
+    procedure TestKnownBinaryExtensions;
+    procedure TestKnownTextExtensions;
+    procedure TestBufferPlainAndUtf8Text;
+    procedure TestBufferUtf16BomText;
+    procedure TestBufferRejectsNulBytes;
+    procedure TestBufferRejectsControlBytesWithoutNul;
+    procedure TestBufferRejectsBinaryMagicHeaders;
+    procedure TestBufferRejectsHighEntropyBinaryWithoutNul;
+    procedure TestFileLikelyTextOnDisk;
+  end;
+
+  TTestNavHistoryAndPaths = class(TTestCase)
+  published
+    procedure TestNormalizeDirPath;
+    procedure TestGetParentDirectory;
+    procedure TestIsValidFileName;
+    procedure TestNavHistoryPushBackForward;
+    procedure TestNavHistorySkipsConsecutiveDuplicates;
+    procedure TestNavHistoryTruncatesForwardOnPush;
+    procedure TestNavHistoryRespectsMaxEntries;
+  end;
+
 implementation
 
 { TTestPathQuotes }
@@ -591,6 +615,256 @@ begin
   AssertTrue('length ' + IntToStr(Length(S)), Length(S) <= 16);
 end;
 
+{ TTestBinaryDetection }
+
+procedure TTestBinaryDetection.TestKnownBinaryExtensions;
+begin
+  AssertTrue(IsKnownBinaryExtension('app.exe'));
+  AssertTrue(IsKnownBinaryExtension('C:\bin\lib.DLL'));
+  AssertTrue(IsKnownBinaryExtension('archive.bz2'));
+  AssertTrue(IsKnownBinaryExtension('data.sqlite'));
+  AssertTrue(IsKnownBinaryExtension('movie.mp4'));
+  AssertTrue(IsKnownBinaryExtension('doc.docx'));
+  AssertTrue(IsKnownBinaryExtension('unit.ppu'));
+  AssertFalse(IsKnownBinaryExtension('notes.txt'));
+  AssertFalse(IsKnownBinaryExtension('app.ts'));
+  AssertFalse(IsKnownBinaryExtension('MainForm.pas'));
+  AssertFalse(IsKnownBinaryExtension('README'));
+end;
+
+procedure TTestBinaryDetection.TestKnownTextExtensions;
+begin
+  AssertTrue(IsKnownTextExtension('README.md'));
+  AssertTrue(IsKnownTextExtension('Dockerfile'));
+  AssertTrue(IsKnownTextExtension('.gitignore'));
+  AssertTrue(IsKnownTextExtension('script.ps1'));
+  AssertTrue(IsKnownTextExtension('AceUtils.lpi'));
+  AssertFalse(IsKnownTextExtension('photo.png'));
+  AssertFalse(IsKnownTextExtension('unknown.xyz'));
+end;
+
+procedure TTestBinaryDetection.TestBufferPlainAndUtf8Text;
+var
+  S: string;
+begin
+  S := 'Hello, world!'#13#10'Second line with tab'#9'and UTF-8 '#$E2#$80#$94' em-dash.'#10;
+  AssertTrue(IsBufferText(@S[1], Length(S)));
+  S := #$EF#$BB#$BF'UTF-8 with BOM and emoji '#$F0#$9F#$9A#$80;
+  AssertTrue(IsBufferText(@S[1], Length(S)));
+end;
+
+procedure TTestBinaryDetection.TestBufferUtf16BomText;
+var
+  Buf: array[0..9] of Byte;
+begin
+  // UTF-16 LE BOM + "Hi\r\n"
+  Buf[0] := $FF; Buf[1] := $FE;
+  Buf[2] := Ord('H'); Buf[3] := 0;
+  Buf[4] := Ord('i'); Buf[5] := 0;
+  Buf[6] := 13; Buf[7] := 0;
+  Buf[8] := 10; Buf[9] := 0;
+  AssertTrue(IsBufferText(@Buf[0], Length(Buf)));
+end;
+
+procedure TTestBinaryDetection.TestBufferRejectsNulBytes;
+var
+  S: string;
+begin
+  S := 'Hello'#0'World';
+  AssertFalse(IsBufferText(@S[1], Length(S)));
+end;
+
+procedure TTestBinaryDetection.TestBufferRejectsControlBytesWithoutNul;
+var
+  S: string;
+begin
+  // Binary blob with NO #0 byte, but contains control byte $07 / $02
+  S := 'ABCD'#$02'EFGH'#$07'IJKL';
+  AssertFalse(IsBufferText(@S[1], Length(S)));
+end;
+
+procedure TTestBinaryDetection.TestBufferRejectsBinaryMagicHeaders;
+var
+  S: string;
+begin
+  // bzip2 header has NO NUL bytes and only printable ASCII in first 10 bytes!
+  S := 'BZh91AY&SYsomecompressedpayload';
+  AssertFalse(IsBufferText(@S[1], Length(S)));
+  // PDF header
+  S := '%PDF-1.7'#10'1 0 obj';
+  AssertFalse(IsBufferText(@S[1], Length(S)));
+  // SQLite header
+  S := 'SQLite format 3 something';
+  AssertFalse(IsBufferText(@S[1], Length(S)));
+end;
+
+procedure TTestBinaryDetection.TestBufferRejectsHighEntropyBinaryWithoutNul;
+var
+  Buf: array[0..255] of Byte;
+  i: Integer;
+begin
+  // Simulate compressed/encrypted data with no NUL and no control bytes (bytes $80..$FE)
+  for i := 0 to High(Buf) do
+    Buf[i] := $80 + ((i * 37) mod 120);
+  AssertFalse(IsBufferText(@Buf[0], Length(Buf)));
+end;
+
+procedure TTestBinaryDetection.TestFileLikelyTextOnDisk;
+var
+  TmpDir, TxtPath, FakeTxtPath, BinPath: string;
+  FS: TFileStream;
+  Data: string;
+begin
+  TmpDir := IncludeTrailingPathDelimiter(GetTempDir(False));
+  TxtPath := TmpDir + Format('ace_test_text_%d.txt', [GetProcessID]);
+  FakeTxtPath := TmpDir + Format('ace_test_fake_%d.txt', [GetProcessID]);
+  BinPath := TmpDir + Format('ace_test_bin_%d.dat', [GetProcessID]);
+  try
+    // Valid text file
+    Data := 'Line 1'#13#10'Line 2'#13#10;
+    FS := TFileStream.Create(TxtPath, fmCreate);
+    try FS.WriteBuffer(Data[1], Length(Data)); finally FS.Free; end;
+
+    // Misnamed binary with .txt extension
+    Data := 'MZ'#0#0#$03#$04'binary';
+    FS := TFileStream.Create(FakeTxtPath, fmCreate);
+    try FS.WriteBuffer(Data[1], Length(Data)); finally FS.Free; end;
+
+    // Known binary extension .dat even with text bytes
+    Data := 'just bytes';
+    FS := TFileStream.Create(BinPath, fmCreate);
+    try FS.WriteBuffer(Data[1], Length(Data)); finally FS.Free; end;
+
+    AssertTrue(IsFileLikelyText(TxtPath));
+    AssertFalse(IsFileLikelyText(FakeTxtPath));
+    AssertFalse(IsFileLikelyText(BinPath));
+  finally
+    if FileExists(TxtPath) then DeleteFile(TxtPath);
+    if FileExists(FakeTxtPath) then DeleteFile(FakeTxtPath);
+    if FileExists(BinPath) then DeleteFile(BinPath);
+  end;
+end;
+
+{ TTestNavHistoryAndPaths }
+
+procedure TTestNavHistoryAndPaths.TestNormalizeDirPath;
+begin
+  AssertEquals(P('C:\'), NormalizeDirPath('C:'));
+  AssertEquals(P('C:\'), NormalizeDirPath(P('C:\')));
+  AssertEquals(P('C:\Users\Test'), NormalizeDirPath(P('C:\Users\Test\')));
+  AssertEquals(P('C:\Users\Test'), NormalizeDirPath(P('"C:\Users\Test\"')));
+  AssertEquals(P('\\server\share\'), NormalizeDirPath(P('\\server\share')));
+  AssertEquals(P('\\server\share\dir'), NormalizeDirPath(P('\\server\share\dir\')));
+end;
+
+procedure TTestNavHistoryAndPaths.TestGetParentDirectory;
+begin
+  AssertEquals('', GetParentDirectory(P('C:\')));
+  AssertEquals('', GetParentDirectory('C:'));
+  AssertEquals(P('C:\'), GetParentDirectory(P('C:\Users')));
+  AssertEquals(P('C:\Users'), GetParentDirectory(P('C:\Users\Test\')));
+  AssertEquals('', GetParentDirectory(P('\\server\share\')));
+  AssertEquals(P('\\server\share\'), GetParentDirectory(P('\\server\share\sub')));
+end;
+
+procedure TTestNavHistoryAndPaths.TestIsValidFileName;
+begin
+  AssertTrue(IsValidFileName('Notes.txt'));
+  AssertTrue(IsValidFileName('My Folder 2026'));
+  AssertFalse(IsValidFileName(''));
+  AssertFalse(IsValidFileName('   '));
+  AssertFalse(IsValidFileName('.'));
+  AssertFalse(IsValidFileName('..'));
+  AssertFalse(IsValidFileName('bad/name'));
+  AssertFalse(IsValidFileName('bad:name'));
+  AssertFalse(IsValidFileName('trailing.'));
+  AssertFalse(IsValidFileName('trailing '));
+end;
+
+procedure TTestNavHistoryAndPaths.TestNavHistoryPushBackForward;
+var
+  H: TNavHistory;
+begin
+  H := TNavHistory.Create;
+  try
+    AssertFalse(H.CanGoBack);
+    AssertFalse(H.CanGoForward);
+    H.Push(P('C:\A'));
+    AssertFalse(H.CanGoBack);
+    H.Push(P('C:\B'));
+    H.Push(P('C:\C'));
+    AssertTrue(H.CanGoBack);
+    AssertFalse(H.CanGoForward);
+    AssertEquals(P('C:\B'), H.BackTarget);
+    AssertEquals(P('C:\B'), H.GoBack);
+    AssertTrue(H.CanGoBack);
+    AssertTrue(H.CanGoForward);
+    AssertEquals(P('C:\C'), H.ForwardTarget);
+    AssertEquals(P('C:\A'), H.GoBack);
+    AssertFalse(H.CanGoBack);
+    AssertEquals(P('C:\B'), H.GoForward);
+    AssertEquals(P('C:\C'), H.GoForward);
+    AssertFalse(H.CanGoForward);
+  finally
+    H.Free;
+  end;
+end;
+
+procedure TTestNavHistoryAndPaths.TestNavHistorySkipsConsecutiveDuplicates;
+var
+  H: TNavHistory;
+begin
+  H := TNavHistory.Create;
+  try
+    H.Push(P('C:\Desktop'));
+    H.Push(P('c:\desktop\'));
+    AssertEquals(1, H.Count);
+    AssertFalse(H.CanGoBack);
+  finally
+    H.Free;
+  end;
+end;
+
+procedure TTestNavHistoryAndPaths.TestNavHistoryTruncatesForwardOnPush;
+var
+  H: TNavHistory;
+begin
+  H := TNavHistory.Create;
+  try
+    H.Push(P('C:\A'));
+    H.Push(P('C:\B'));
+    H.Push(P('C:\C'));
+    AssertEquals(P('C:\B'), H.GoBack);
+    H.Push(P('C:\D'));
+    AssertFalse(H.CanGoForward);
+    AssertEquals(3, H.Count);
+    AssertEquals(P('C:\D'), H.Current);
+    AssertEquals(P('C:\B'), H.GoBack);
+  finally
+    H.Free;
+  end;
+end;
+
+procedure TTestNavHistoryAndPaths.TestNavHistoryRespectsMaxEntries;
+var
+  H: TNavHistory;
+  i: Integer;
+begin
+  H := TNavHistory.Create(4);
+  try
+    for i := 1 to 10 do
+      H.Push(Format(P('C:\Dir%d'), [i]));
+    AssertEquals(4, H.Count);
+    AssertEquals(P('C:\Dir10'), H.Current);
+    AssertEquals(P('C:\Dir9'), H.GoBack);
+    AssertEquals(P('C:\Dir8'), H.GoBack);
+    AssertEquals(P('C:\Dir7'), H.GoBack);
+    AssertFalse(H.CanGoBack);
+  finally
+    H.Free;
+  end;
+end;
+
 initialization
   RegisterTest(TTestPathQuotes);
   RegisterTest(TTestSearchPatterns);
@@ -598,4 +872,6 @@ initialization
   RegisterTest(TTestTextHelpers);
   RegisterTest(TTestExplorerSort);
   RegisterTest(TTestTabsAndRecent);
+  RegisterTest(TTestBinaryDetection);
+  RegisterTest(TTestNavHistoryAndPaths);
 end.
