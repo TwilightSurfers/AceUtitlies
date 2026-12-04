@@ -111,6 +111,8 @@ type
     procedure TestNavHistorySkipsConsecutiveDuplicates;
     procedure TestNavHistoryTruncatesForwardOnPush;
     procedure TestNavHistoryRespectsMaxEntries;
+    procedure TestClampWindowBoundsKeepsValidRect;
+    procedure TestClampWindowBoundsFixesOffscreenAndOversize;
   end;
 
 implementation
@@ -863,6 +865,39 @@ begin
   finally
     H.Free;
   end;
+end;
+
+procedure TTestNavHistoryAndPaths.TestClampWindowBoundsKeepsValidRect;
+var
+  L, T, W, H: Integer;
+begin
+  L := 120; T := 80; W := 1100; H := 700;
+  ClampWindowBounds(L, T, W, H, 0, 0, 1920, 1040);
+  AssertEquals(120, L);
+  AssertEquals(80, T);
+  AssertEquals(1100, W);
+  AssertEquals(700, H);
+end;
+
+procedure TTestNavHistoryAndPaths.TestClampWindowBoundsFixesOffscreenAndOversize;
+var
+  L, T, W, H: Integer;
+begin
+  // Offscreen right/bottom and too small
+  L := 3000; T := 2000; W := 200; H := 100;
+  ClampWindowBounds(L, T, W, H, 0, 0, 1920, 1040);
+  AssertEquals(640, W);
+  AssertEquals(420, H);
+  AssertEquals(1920 - 640, L);
+  AssertEquals(1040 - 420, T);
+
+  // Oversize larger than work area
+  L := -500; T := -300; W := 2500; H := 1500;
+  ClampWindowBounds(L, T, W, H, 0, 0, 1920, 1040);
+  AssertEquals(0, L);
+  AssertEquals(0, T);
+  AssertEquals(1920, W);
+  AssertEquals(1040, H);
 end;
 
 initialization

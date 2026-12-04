@@ -114,7 +114,7 @@ A complete text and code editor powered by `TSynEdit`:
   - *Open Notepad*
   - *Exit*
 - **One-Click Restore**: Left-clicking the tray icon restores the window to normal view immediately.
-- **Persistent Setting**: Preferences are saved across restarts in `AceUtils.ini`.
+- **Persistent Window & Workspace State**: Automatically saves and restores window size/position/maximized state (clamped safely to the active monitor), splitter widths, active tab, Search options, and Explorer's **Preview Always** preference across sessions in `AceUtils.ini`. Closing or dismissing the Preview window never wipes out your **Preview Always** setting.
 
 ### 📑 8. Dynamic Tab Presentation & Styling
 - **Multiple Tab Presentation Modes**: Switch instantly between **Classic Tabs**, **Modern Flat Buttons**, and **Push Buttons** at runtime via **View → Tab Style** (or right-click the tab strip).
@@ -238,7 +238,7 @@ powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
 
 On Linux run `lazbuild -B tests/AceTests.lpi && tests/bin/AceTests --all --format=plain`.
 
-The script builds `tests/AceTests.lpi` (an fpcunit console runner), copies `pdfium.dll` next to it, and runs all 81 unit tests. It covers search patterns, path cleanup, parent directory & filename validation, `TNavHistory` Back/Forward navigation, strict binary vs. text detection, list formatting, Explorer sort order, tab cycling, recent files, and real PDF rendering (page count, sizes, pixels, error codes, no file locking). The exit code is non-zero on any failure.
+The script builds `tests/AceTests.lpi` (an fpcunit console runner), copies `pdfium.dll` next to it, and runs all 83 unit tests. It covers search patterns, path cleanup, parent directory & filename validation, `TNavHistory` Back/Forward navigation, window bounds clamping, strict binary vs. text detection, list formatting, Explorer sort order, tab cycling, recent files, and real PDF rendering (page count, sizes, pixels, error codes, no file locking). The exit code is non-zero on any failure.
 
 ### Compile via Lazarus IDE (Windows or Linux)
 1. Open Lazarus.

@@ -506,6 +506,7 @@ type
     procedure btnUserHomeClick(Sender: TObject);
     procedure btnDesktopClick(Sender: TObject);
     procedure ShellTreeView1SelectionChanged(Sender: TObject);
+    procedure SearchOptionChanged(Sender: TObject);
     procedure cbEnablePreviewChange(Sender: TObject);
     procedure lvResultsClick(Sender: TObject);
     procedure lvResultsDblClick(Sender: TObject);
@@ -804,6 +805,8 @@ type
 
   private
     FLoadingSettings: Boolean;
+    FNormalBounds: TRect;
+    FHasNormalBounds: Boolean;
 
     // Memory & Notes State & Helpers
     FMemoryFragments: array of TMemoryFragment;
@@ -1028,7 +1031,8 @@ var
   Ini: TIniFile;
   UserPrefersDark: Boolean;
   ColorStr: string;
-  i: Integer;
+  i, WinL, WinT, WinW, WinH, PaneW: Integer;
+  WA: TRect;
 begin
   FLoadingSettings := True;
   try
@@ -1056,6 +1060,32 @@ begin
           PageControl1.Style := tsTabs;
         end;
       end;
+
+      // Window Geometry & Splitters
+      if Ini.ValueExists('Window', 'Width') and Ini.ValueExists('Window', 'Height') then
+      begin
+        WinL := Ini.ReadInteger('Window', 'Left', Left);
+        WinT := Ini.ReadInteger('Window', 'Top', Top);
+        WinW := Ini.ReadInteger('Window', 'Width', Width);
+        WinH := Ini.ReadInteger('Window', 'Height', Height);
+        WA := Screen.WorkAreaRect;
+        ClampWindowBounds(WinL, WinT, WinW, WinH, WA.Left, WA.Top, WA.Right, WA.Bottom);
+        Position := poDesigned;
+        SetBounds(WinL, WinT, WinW, WinH);
+        FNormalBounds := BoundsRect;
+        FHasNormalBounds := True;
+        if Ini.ReadBool('Window', 'Maximized', False) then
+          WindowState := wsMaximized;
+      end;
+      PaneW := Ini.ReadInteger('Window', 'SearchTreeWidth', 0);
+      if (PaneW >= 120) and (PaneW <= 700) then
+        pnlLeft.Width := PaneW;
+      PaneW := Ini.ReadInteger('Window', 'ExplorerTreeWidth', 0);
+      if (PaneW >= 120) and (PaneW <= 700) then
+        pnlExpLeft.Width := PaneW;
+      PaneW := Ini.ReadInteger('Window', 'MemoryListWidth', 0);
+      if (PaneW >= 160) and (PaneW <= 900) then
+        pnlMemoryLeft.Width := PaneW;
 
       // Active Tab (defaults to The Real Explorer on initial launch)
       ColorStr := Ini.ReadString('General', 'ActiveTab', 'The Real Explorer');
@@ -1099,6 +1129,8 @@ begin
       if (FExpDefaultFolder = '') or (not DirectoryExists(FExpDefaultFolder)) then
         FExpDefaultFolder := GetUserDesktopPath;
       cbExpPreviewAlways.Checked := Ini.ReadBool('Explorer', 'PreviewAlways', False);
+      if Assigned(miExpPreview) then
+        miExpPreview.Checked := cbExpPreviewAlways.Checked;
       FExpSortColumn := Ini.ReadInteger('Explorer', 'SortColumn', EXP_COL_TYPE);
       if (FExpSortColumn < EXP_COL_NAME) or (FExpSortColumn > EXP_COL_DATE) then
         FExpSortColumn := EXP_COL_TYPE;
@@ -1157,6 +1189,7 @@ procedure TfrmMain.SaveAllOptions;
 var
   Ini: TIniFile;
   i: Integer;
+  SaveRect: TRect;
 begin
   if FLoadingSettings then Exit;
   Ini := TIniFile.Create(GetIniPath);
@@ -1169,6 +1202,25 @@ begin
     Ini.WriteBool('General', 'TallTabs', FTallTabs);
     if Assigned(PageControl1.ActivePage) then
       Ini.WriteString('General', 'ActiveTab', TabSettingName(PageControl1.ActivePage.Caption));
+
+    // Window Geometry & Splitters
+    if WindowState = wsNormal then
+      SaveRect := BoundsRect
+    else if FHasNormalBounds then
+      SaveRect := FNormalBounds
+    else
+      SaveRect := BoundsRect;
+    if (SaveRect.Right - SaveRect.Left >= 300) and (SaveRect.Bottom - SaveRect.Top >= 200) then
+    begin
+      Ini.WriteInteger('Window', 'Left', SaveRect.Left);
+      Ini.WriteInteger('Window', 'Top', SaveRect.Top);
+      Ini.WriteInteger('Window', 'Width', SaveRect.Right - SaveRect.Left);
+      Ini.WriteInteger('Window', 'Height', SaveRect.Bottom - SaveRect.Top);
+    end;
+    Ini.WriteBool('Window', 'Maximized', WindowState = wsMaximized);
+    Ini.WriteInteger('Window', 'SearchTreeWidth', pnlLeft.Width);
+    Ini.WriteInteger('Window', 'ExplorerTreeWidth', pnlExpLeft.Width);
+    Ini.WriteInteger('Window', 'MemoryListWidth', pnlMemoryLeft.Width);
 
     // Search Options
     Ini.WriteBool('Search', 'Subfolders', cbSubfolders.Checked);
@@ -1203,10 +1255,11 @@ begin
 
     // Memory & Notes Options
     Ini.WriteInteger('Memory', 'ManagerLimit', FMemoryLimit);
+    Ini.UpdateFile;
   finally
     Ini.Free;
   end;
-  SaveQuickNotes;
+  FlushQuickNotesIfDirty(True);
 end;
 
 type
@@ -1613,12 +1666,15 @@ begin
   if cbRunInTray.Checked and (not FAllowClose) then
   begin
     CanClose := False;
+    SaveAllOptions;
     EnsureTrayIconLoaded;
     Hide;
     TrayIcon1.Show;
     Exit;
   end;
   CanClose := PromptSaveIfModified;
+  if CanClose then
+    SaveAllOptions; // Persist live state before child/secondary forms tear down
 end;
 
 procedure TfrmMain.AppMinimize(Sender: TObject);
@@ -1633,6 +1689,7 @@ end;
 
 procedure TfrmMain.cbRunInTrayChange(Sender: TObject);
 begin
+  if FLoadingSettings then Exit;
   EnsureTrayIconLoaded;
   TrayIcon1.Visible := cbRunInTray.Checked;
   SaveAllOptions;
@@ -2745,7 +2802,7 @@ procedure TfrmMain.EnsureCheckBoxLabels;
     // Temporarily anchor top-left so changing Width does not shift Left when akRight is present
     ACB.Anchors := [akTop, akLeft];
     ACB.Caption := '';
-    ACB.Width := 18;
+    ACB.Width := Scale96ToForm(18);
     ACB.Left := OrigLeft;
     ACB.Anchors := OrigAnchors;
 
@@ -3832,6 +3889,8 @@ begin
   end;
 
   Content := Trim(edtContent.Text);
+  FSelectedPath := ExcludeTrailingPathDelimiter(SearchPath);
+  SaveAllOptions;
 
   // Clear previous results
   lvResults.Items.BeginUpdate;
@@ -3974,8 +4033,15 @@ begin
   end;
 end;
 
+procedure TfrmMain.SearchOptionChanged(Sender: TObject);
+begin
+  if not FLoadingSettings then
+    SaveAllOptions;
+end;
+
 procedure TfrmMain.cbEnablePreviewChange(Sender: TObject);
 begin
+  if FLoadingSettings then Exit;
   if not cbEnablePreview.Checked then
   begin
     if Assigned(frmPreview) then
@@ -3986,6 +4052,7 @@ begin
     if lvResults.Selected <> nil then
       TriggerFilePreview(lvResults.Selected);
   end;
+  SaveAllOptions;
 end;
 
 procedure TfrmMain.lvResultsClick(Sender: TObject);
@@ -4351,6 +4418,8 @@ begin
     RefreshListViewTheme(lvResults, SUBCLASS_ID_LVRESULTS);
   end;
   {$ENDIF}
+  if not FLoadingSettings then
+    SaveAllOptions;
 end;
 
 function TfrmMain.ExtractExecutableFromCommand(const Cmd: string): string;
@@ -5786,6 +5855,7 @@ end;
 
 procedure TfrmMain.cbWordWrapClick(Sender: TObject);
 begin
+  if FLoadingSettings then Exit;
   if cbWordWrap.Checked then
   begin
     if FWrapPlugin = nil then
@@ -6846,6 +6916,11 @@ procedure TfrmMain.FormResize(Sender: TObject);
 var
   i, RightPanelsWidth: Integer;
 begin
+  if Visible and (not FLoadingSettings) and (WindowState = wsNormal) then
+  begin
+    FNormalBounds := BoundsRect;
+    FHasNormalBounds := True;
+  end;
   if (StatusBar1 = nil) or (StatusBar1.Panels.Count = 0) then Exit;
   // Sum the real (DPI-scaled) widths of the right-hand panels and reserve a
   // square for the size grip, so the clock/INS panels stay on screen at any scaling
@@ -7078,12 +7153,17 @@ begin
   mmoAboutFeatures.Lines.Add('   - Context-aware Ctrl+F, F5 and Ctrl+L; Explorer Alt+arrows; Notepad Ctrl+G, F3, Ctrl+H, Ctrl+W.');
   mmoAboutFeatures.Lines.Add('   - Recent Files list (last 10) and Help > Keyboard Shortcuts (F1).');
 
-  lblAboutTitle.Caption := 'Ace''s Utilities  v1.6.0';
+  lblAboutTitle.Caption := 'Ace''s Utilities  v1.6.1';
 
   mmoAboutBuildLog.Lines.Clear;
   mmoAboutBuildLog.Lines.Add('================================================================');
   mmoAboutBuildLog.Lines.Add('ACE''S UTILITIES - BUILD HISTORY & CHANGELOG');
   mmoAboutBuildLog.Lines.Add('================================================================');
+  mmoAboutBuildLog.Lines.Add('');
+  mmoAboutBuildLog.Lines.Add('[v1.6.1] - 2026-12-04');
+  mmoAboutBuildLog.Lines.Add('  * Preview Always Fix: Removed the destructive cbExpPreviewAlways.Checked := False inside TfrmPreview.FormHide, which wiped out PreviewAlways=1 on app shutdown, Open in Editor, Search preview toggle, and preview close.');
+  mmoAboutBuildLog.Lines.Add('  * Reliable State Persistence: Persist Search checkboxes, Enable Preview, LastSearchPath, ActiveTab, window bounds/maximized state (clamped via AceCore.ClampWindowBounds), and splitter widths immediately on change and before window teardown in FormCloseQuery; flushed INI updates explicitly.');
+  mmoAboutBuildLog.Lines.Add('  * Explorer Preview UX & DPI Polish: Checking Preview Always with no file selected no longer pops up an empty unthemed preview window; clicking the Preview toolbar button while Preview Always is active re-opens a dismissed preview; scaled checkbox widths for high-DPI and widened Preview Always layout.');
   mmoAboutBuildLog.Lines.Add('');
   mmoAboutBuildLog.Lines.Add('[v1.6.0] - 2026-11-27');
   mmoAboutBuildLog.Lines.Add('  * Fast Cold Startup: Lazy-instantiated all 40 syntax highlighters (Notepad + Preview), deferred About tab assets and Context Menu registry scanning until visited, eliminated triple Explorer population and redundant theme passes at launch, and added extension-based shell icon caching (SHGFI_USEFILEATTRIBUTES).');
@@ -7735,7 +7815,20 @@ begin
 end;
 
 procedure TfrmMain.btnExpPreviewClick(Sender: TObject);
+var
+  SelPath: string;
 begin
+  // If Preview Always is already ON but the user previously dismissed the window,
+  // clicking the Preview button re-opens the preview for the selected file.
+  if cbExpPreviewAlways.Checked and Assigned(frmPreview) and (not frmPreview.Visible) then
+  begin
+    SelPath := GetExplorerSelectedItemPath;
+    if (SelPath <> '') and FileExists(SelPath) and (not DirectoryExists(SelPath)) then
+    begin
+      PreviewExplorerFile(SelPath, False);
+      Exit;
+    end;
+  end;
   cbExpPreviewAlways.Checked := not cbExpPreviewAlways.Checked;
 end;
 
@@ -7748,24 +7841,22 @@ procedure TfrmMain.cbExpPreviewAlwaysChange(Sender: TObject);
 var
   SelPath: string;
 begin
-  if FExpPreviewSyncing then Exit;
+  if FLoadingSettings or FExpPreviewSyncing then Exit;
   FExpPreviewSyncing := True;
   try
     if cbExpPreviewAlways.Checked then
     begin
       SelPath := GetExplorerSelectedItemPath;
-      if (SelPath <> '') and FileExists(SelPath) then
+      if (SelPath <> '') and FileExists(SelPath) and (not DirectoryExists(SelPath)) then
         PreviewExplorerFile(SelPath, False)
-      else if Assigned(frmPreview) then
-      begin
-        if not frmPreview.Visible then
-          frmPreview.ShowNoActivate;
-      end;
+      else
+        SetStatus(' Preview Always enabled - select a file to preview.');
     end
     else
     begin
       if Assigned(frmPreview) and frmPreview.Visible then
         frmPreview.Hide;
+      SetStatus(' Preview Always disabled.');
     end;
 
     if Assigned(miExpPreview) then

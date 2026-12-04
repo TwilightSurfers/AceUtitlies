@@ -509,3 +509,16 @@ Units listed in an `implementation` `uses` clause take precedence over interface
 ### 5. Explorer Selection Safety & Lazarus IDE Editability
 - **Selection Safety**: Use `GetExplorerSelectedItemPath` (returns `''` when `ShellListViewExplorer.Selected = nil`) for Delete, Rename, Copy, and Open actions—never `GetExplorerSelectedPath`, which falls back to `ShellListViewExplorer.Root` (the current folder itself).
 - **Lazarus IDE Hygiene**: Keep every visual control and toolbar button declared in `.lfm` with a 1-to-1 match to published fields in `.pas` (no orphan fields or runtime-only toolbar layouts) so human developers can edit `MainForm.lfm` and `PreviewForm.lfm` cleanly in the Lazarus Form Designer.
+
+---
+
+## 18. State Persistence & `Preview Always` Invariants (v1.6.1)
+
+### 1. Never Mutate Main-Form Preferences Inside Secondary Form `OnHide` (CRITICAL)
+- **The Issue**: Previously, `TfrmPreview.FormHide` executed `frmMain.cbExpPreviewAlways.Checked := False;`. During application exit, LCL hides secondary forms (`frmPreview`) *before* `frmMain.FormDestroy` runs `SaveAllOptions`, unconditionally overwriting `Explorer.PreviewAlways=0` in `AceUtils.ini`. It also wiped the setting whenever the user clicked "Open in Editor", unchecked Search's `Enable Preview`, or dismissed the preview window.
+- **The Rule**: `TfrmPreview.FormHide` only cleans up preview resources (`FCurrentPath := ''; ClosePdf;`). Only explicit user toggles of `cbExpPreviewAlways` (or `btnExpPreview` / `miExpPreview` / `Ctrl+Shift+P`) change `cbExpPreviewAlways.Checked`.
+
+### 2. Guard `FLoadingSettings` & Save Before Window Teardown
+- Every checkbox/option `OnChange` or `OnClick` handler (`cbExpPreviewAlwaysChange`, `cbEnablePreviewChange`, `cbRunInTrayChange`, `cbWordWrapClick`, `SearchOptionChanged`) must exit early when `FLoadingSettings = True` so `LoadAllOptions` never triggers side effects before `frmPreview` exists or before startup finishes.
+- Persist state immediately on option/tab changes AND in `FormCloseQuery` (when `CanClose = True`, before form/control teardown begins), flushing `TIniFile.UpdateFile`.
+- Restore window bounds through `AceCore.ClampWindowBounds` against `Screen.WorkAreaRect` so a saved window never reopens off-screen after monitor changes.

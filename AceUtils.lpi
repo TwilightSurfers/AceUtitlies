@@ -17,8 +17,9 @@
       <AutoIncrementBuild Value="True"/>
       <MajorVersionNr Value="1"/>
       <MinorVersionNr Value="6"/>
-      <BuildNr Value="83"/>
-      <StringTable CompanyName="Twilight Surfers Development" FileDescription="Ace&apos;s Utilities - Real Windows Search, Explorer, Notepad, &amp; Shell Tools" InternalName="AceUtils" LegalCopyright="Copyright (c) 2026 Twilight Surfers Development. MIT License." OriginalFilename="AceUtils.exe" ProductName="Ace&apos;s Utilities" ProductVersion="1.6.0"/>
+      <RevisionNr Value="1"/>
+      <BuildNr Value="84"/>
+      <StringTable CompanyName="Twilight Surfers Development" FileDescription="Ace&apos;s Utilities - Real Windows Search, Explorer, Notepad, &amp; Shell Tools" InternalName="AceUtils" LegalCopyright="Copyright (c) 2026 Twilight Surfers Development. MIT License." OriginalFilename="AceUtils.exe" ProductName="Ace&apos;s Utilities" ProductVersion="1.6.1"/>
     </VersionInfo>
     <BuildModes>
       <Item Name="Default" Default="True"/>
@@ -95,5 +96,8 @@
         </Win32>
       </Options>
     </Linking>
+    <Other>
+      <CustomOptions Value="-oC:\Users\User\.gemini\antigravity\brain\f25838d1-db97-4921-a8a9-5238bdbecfd0\scratch\AceUtils_verify.exe"/>
+    </Other>
   </CompilerOptions>
 </CONFIG>

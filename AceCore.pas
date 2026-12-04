@@ -119,6 +119,12 @@ procedure AddRecentFile(AList: TStrings; const AFileName: string; AMax: Integer 
 // C:\Users\me\very\long\path\Project -> C:\...\path\Project
 function ShortenPath(const APath: string; AMaxLen: Integer): string;
 
+// Clamps restored window bounds to the available monitor work area so a saved
+// window never opens off-screen or smaller than the minimum usable size.
+procedure ClampWindowBounds(var ALeft, ATop, AWidth, AHeight: Integer;
+  AWorkLeft, AWorkTop, AWorkRight, AWorkBottom: Integer;
+  AMinWidth: Integer = 640; AMinHeight: Integer = 420);
+
 implementation
 
 function StripPathQuotes(const APath: string): string;
@@ -1082,6 +1088,31 @@ begin
   // A single last segment that is still too long is cut from the left
   if Length(Result) > AMaxLen then
     Result := Root + '...' + Copy(Tail, Length(Tail) - (AMaxLen - Length(Root) - 3) + 1, MaxInt);
+end;
+
+procedure ClampWindowBounds(var ALeft, ATop, AWidth, AHeight: Integer;
+  AWorkLeft, AWorkTop, AWorkRight, AWorkBottom: Integer;
+  AMinWidth: Integer; AMinHeight: Integer);
+var
+  WorkW, WorkH: Integer;
+begin
+  WorkW := AWorkRight - AWorkLeft;
+  WorkH := AWorkBottom - AWorkTop;
+  if (WorkW <= 0) or (WorkH <= 0) then Exit;
+
+  if AWidth < AMinWidth then AWidth := AMinWidth;
+  if AHeight < AMinHeight then AHeight := AMinHeight;
+  if AWidth > WorkW then AWidth := WorkW;
+  if AHeight > WorkH then AHeight := WorkH;
+
+  if ALeft < AWorkLeft then ALeft := AWorkLeft;
+  if ATop < AWorkTop then ATop := AWorkTop;
+  if ALeft + AWidth > AWorkRight then
+    ALeft := AWorkRight - AWidth;
+  if ATop + AHeight > AWorkBottom then
+    ATop := AWorkBottom - AHeight;
+  if ALeft < AWorkLeft then ALeft := AWorkLeft;
+  if ATop < AWorkTop then ATop := AWorkTop;
 end;
 
 end.

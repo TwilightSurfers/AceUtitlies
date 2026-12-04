@@ -236,8 +236,9 @@ procedure TfrmPreview.FormHide(Sender: TObject);
 begin
   FCurrentPath := '';
   ClosePdf;
-  if Assigned(frmMain) and Assigned(frmMain.cbExpPreviewAlways) then
-    frmMain.cbExpPreviewAlways.Checked := False;
+  // Do NOT uncheck frmMain.cbExpPreviewAlways here: hiding/closing the preview
+  // window (including on app shutdown or Open in Editor) must not wipe out the
+  // user's persistent "Preview Always" preference.
 end;
 
 procedure TfrmPreview.btnCloseClick(Sender: TObject);
@@ -1083,6 +1084,8 @@ end;
 procedure TfrmPreview.ShowNoActivate;
 begin
   if Visible then Exit;
+  if not FThemeApplied then
+    ApplyTheme(FDarkMode);
   {$IFDEF WINDOWS}
   HandleNeeded;
   // Show without stealing keyboard focus from Explorer / Search lists
