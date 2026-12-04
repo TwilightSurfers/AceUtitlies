@@ -378,7 +378,7 @@ begin
       if ADark then
         SetAppMode(2) // ForceDark
       else
-        SetAppMode(0); // Default
+        SetAppMode(3); // ForceLight
     end;
 
     AllowDarkWnd := TAllowDarkModeForWindow(GetProcAddress(hUx, MAKEINTRESOURCE(133)));
@@ -388,6 +388,58 @@ begin
     FlushMenus := TFlushMenuThemes(GetProcAddress(hUx, MAKEINTRESOURCE(136)));
     if Assigned(FlushMenus) then
       FlushMenus();
+  end;
+end;
+
+procedure SafeSetPreviewControlTheme(hwnd: HWND; ADark: Boolean);
+type
+  TAllowDarkModeForWindow = function(hwnd: HWND; allow: BOOL): BOOL; stdcall;
+  TSetWindowThemeProc = function(hwnd: HWND; pszSubAppName: LPCWSTR; pszSubIdList: LPCWSTR): HRESULT; stdcall;
+var
+  hUx: HMODULE;
+  AllowDarkWnd: TAllowDarkModeForWindow;
+  SetWndTheme: TSetWindowThemeProc;
+begin
+  if hwnd = 0 then Exit;
+  hUx := GetModuleHandle('uxtheme.dll');
+  if hUx = 0 then
+    hUx := LoadLibrary('uxtheme.dll');
+  if hUx <> 0 then
+  begin
+    AllowDarkWnd := TAllowDarkModeForWindow(GetProcAddress(hUx, MAKEINTRESOURCE(133)));
+    if Assigned(AllowDarkWnd) then
+      AllowDarkWnd(hwnd, ADark);
+    SetWndTheme := TSetWindowThemeProc(GetProcAddress(hUx, 'SetWindowTheme'));
+    if Assigned(SetWndTheme) then
+    begin
+      if ADark then
+        SetWndTheme(hwnd, 'DarkMode_Explorer', nil)
+      else
+        SetWndTheme(hwnd, nil, nil);
+    end;
+    Windows.SendMessage(hwnd, $031A {WM_THEMECHANGED}, 0, 0);
+  end;
+end;
+
+procedure ApplyPreviewWin32ChildThemes(AParent: TWinControl; ADark: Boolean);
+var
+  i: Integer;
+  Ctrl: TControl;
+  WC: TWinControl;
+begin
+  if AParent = nil then Exit;
+  for i := 0 to AParent.ControlCount - 1 do
+  begin
+    Ctrl := AParent.Controls[i];
+    if not (Ctrl is TWinControl) then Continue;
+    WC := TWinControl(Ctrl);
+    if WC.HandleAllocated and ((WC is TButton) or (WC is TCustomEdit) or (WC is TSynEdit)) then
+    begin
+      SafeSetPreviewControlTheme(WC.Handle, ADark);
+      WC.Invalidate;
+    end;
+    if WC is TCustomPanel then
+      ApplyPreviewWin32ChildThemes(WC, ADark);
   end;
 end;
 {$ENDIF}
@@ -536,9 +588,22 @@ begin
 
   synPreview.Color := EditBg;
   synPreview.Font.Color := TextColor;
-  synPreview.SelectedColor.Background := $006B4D2B;
-  synPreview.SelectedColor.Foreground := clWhite;
+  if ADark then
+  begin
+    synPreview.SelectedColor.Background := $006B4D2B;
+    synPreview.SelectedColor.Foreground := clWhite;
+  end
+  else
+  begin
+    synPreview.SelectedColor.Background := clHighlight;
+    synPreview.SelectedColor.Foreground := clHighlightText;
+  end;
   ApplySynEditGutterTheme(synPreview, ADark, GutterBg);
+
+  {$IFDEF WINDOWS}
+  if HandleAllocated then
+    ApplyPreviewWin32ChildThemes(Self, ADark);
+  {$ENDIF}
 
   ApplyHighlighterTheme(ADark);
 end;
@@ -1088,6 +1153,9 @@ begin
     ApplyTheme(FDarkMode);
   {$IFDEF WINDOWS}
   HandleNeeded;
+  SetWindowsTitleBarDark(Self, FDarkMode);
+  SafeApplyUxThemeDarkMode(Handle, FDarkMode);
+  ApplyPreviewWin32ChildThemes(Self, FDarkMode);
   // Show without stealing keyboard focus from Explorer / Search lists
   ShowWindow(Handle, SW_SHOWNOACTIVATE);
   Visible := True;

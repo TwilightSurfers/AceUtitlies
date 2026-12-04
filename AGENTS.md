@@ -400,35 +400,29 @@ begin
   In light mode, restore `Options := Options + [tvoThemedDraw]`.
   Implement `OnCustomDrawItem` to ensure node brush and font colors remain high-contrast in all selection and focus states.
 
-### 3. ListView Item & SubItem Custom Draw & Cracker Classes
-- **The Issue**: Without `OnCustomDrawItem` and `OnCustomDrawSubItem`, LCL Win32 `win32wscustomlistview.inc` skips `clrText` assignment, causing subitem text (size, type, date modified) to fall back to black system text.
+### 3. ListView Item & SubItem Custom Draw — Avoiding `#000000` Cell Cutouts (CRITICAL)
+- **The Issue**: Whenever LCL's `TCustomListView.OnCustomDrawItem` or `OnCustomDrawSubItem` is assigned on Windows, `win32wscustomlistview.inc` (`HandleListViewCustomDraw`) unconditionally executes:
+  ```pascal
+  DrawInfo^.clrText := ColorToRGB(ALV.Canvas.Font.Color);
+  DrawInfo^.clrTextBk := ColorToRGB(ALV.Canvas.Brush.Color);
+  ```
+  LCL can never emit `CLR_NONE` (`$FFFFFFFF`) through `Canvas.Brush.Color`. Under `DarkMode_Explorer`, setting an opaque `clrTextBk` breaks `SysListView32`'s alpha-buffered selection pill and punches **solid `#000000` rectangular boxes** tightly behind every single cell's text in selected rows. Additionally, Win32's `uItemState` (`CDIS_SELECTED`) is unreliable on subitems (`CDDS_SUBITEM`), causing inconsistent single-cell highlights, and `GridLines = True` paints bright `#C0C0C0` spreadsheet lines in dark mode.
 - **The Rule**:
-  1. Implement unified `ListViewCustomDrawItem` and `ListViewCustomDrawSubItem` setting `$00F0F0F0` for items and `$00D8D8D8` for subitems in dark mode.
-  2. For `TShellListView`, because `OnCustomDrawItem` and `OnCustomDrawSubItem` are protected in `TCustomListView` and not published in `TShellListView`, define a cracker class:
-     ```pascal
-     type
-       TShellListViewCracker = class(TShellListView);
-     ```
-     Cast and assign the custom draw handlers in `FormCreate`:
-     ```pascal
-     TShellListViewCracker(ShellListViewExplorer).OnCustomDrawItem := @ListViewCustomDrawItem;
-     TShellListViewCracker(ShellListViewExplorer).OnCustomDrawSubItem := @ListViewCustomDrawSubItem;
-     ```
-  3. Re-apply themes and subclasses upon tab switching in `PageControl1Change` to account for controls whose Win32 window handles were lazily allocated.
+  1. Keep `OnCustomDrawItem := nil` and `OnCustomDrawSubItem := nil` on all 4 ListViews (`lvResults`, `ShellListViewExplorer`, `lvMemory`, `lvContextMenu`) on Windows in **both** Dark and Light modes.
+  2. Handle `WM_NOTIFY` / `NM_CUSTOMDRAW` directly in `ListViewParentSubclassProc` (subclassed on each ListView's parent container). Always set `lvcd^.clrTextBk := COLORREF($FFFFFFFF)` (`CLR_NONE`) so Windows paints full-row hover, focused selection, and unfocused selection smoothly with zero cell cutouts.
+  3. Query authoritative row selection via `SendMessage(hLV, LVM_GETITEMSTATE, ItemIndex, LVIS_SELECTED)` (never rely on `uItemState` on subitems). Enable `LVS_EX_DOUBLEBUFFER` via `LVM_SETEXTENDEDLISTVIEWSTYLE`.
+  4. Toggle `GridLines := not ADark` on `lvResults`, `lvMemory`, and `lvContextMenu` so Light Mode keeps subtle gridlines while Dark Mode stays clean.
+  5. In Light Mode, return `CDRF_DODEFAULT` for non-`lvContextMenu` ListViews (100% pure native Windows Explorer rendering), and only tint STALE `lvContextMenu` rows crimson with `clrTextBk := CLR_NONE`.
 
-### 4. Runtime Dark/Light Mode Switching Invariants (CRITICAL)
-- **The Issue**: When toggling between Dark Mode and Light Mode at runtime:
-  1. If `OnCustomDrawItem` / `OnCustomDrawSubItem` remain attached in Light Mode, LCL's `win32wscustomlistview.inc` unconditionally assigns `DrawInfo^.clrTextBk := ColorToRGB(ALV.Canvas.Brush.Color)`, which overrides Windows native Explorer selection and hover effects, causing opaque white/blue text blocks or stuck dark rectangles.
-  2. If custom draw handlers check `cdsFocused in State`, items retain dark selection styling even after losing selection or when focus moves.
-  3. `SysListView32` and `SysHeader32` cache internal `HTHEME` handles. Merely calling `SetWindowTheme` does not flush the cache, causing column headers or list items to stay dark or render with stale themes.
-  4. Non-transparent text backgrounds (`LVM_SETTEXTBKCOLOR`) draw solid rectangular boxes over selection highlights.
-- **The Rule**:
-  1. **Dynamic Wiring / Unwiring**: In `ApplyTheme`, assign custom draw handlers when `ADark = True`, and unhook them (`:= nil`) when `ADark = False` (except special status items like stale context menu verbs). In `ListViewCustomDrawItem`, guard immediately with `if not FDarkMode then begin DefaultDraw := True; Exit; end;`.
-  2. **Strict Selection Check**: Check `if cdsSelected in State then` strictly. Never include `cdsFocused in State` in selection styling.
-  3. **Transparent Text Background**: Always send `Windows.SendMessage(ALV.Handle, $1026 {LVM_SETTEXTBKCOLOR}, 0, $FFFFFFFF {CLR_NONE});` in both themes.
-  4. **Force Theme Cache Flush**: Always call `SetWindowPos(Handle, 0, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_FRAMECHANGED)` and send `WM_THEMECHANGED` (`$031A`) to both the control and its header (`ListView_GetHeader`).
-  5. **Header Theme Reset**: In Light Mode, set header theme back to `'ItemsView'` (not non-existent `'Explorer'`), and list view theme to `'Explorer'`.
-  6. **Explorer List Refresh**: For `ShellListViewExplorer`, call `ShellListViewExplorer.UpdateView;` and `EnsureExplorerSystemImageList;` upon theme change to cleanly re-populate items and system shell icon caches.
+### 4. Dark Mode Tabs, Child Controls, StatusBar & LCL `EraseBkgndStack` Invariant (CRITICAL)
+- **TabControl `EraseBkgndStack` Trap**: Win32 `SysTabControl32` (`PageControl1`, `pcAboutInfo`) has no native dark visual style and is custom-painted in dark mode by `TabControlDarkSubclassProc` (passing straight through to `DefSubclassProc` in Light Mode). **CRITICAL**: When a child `TTabSheet` (`isTabPage = True`) paints in LCL Win32, `win32callback.inc` pushes `ecDiscard` onto a global `EraseBkgndStack` expecting the parent `PageControl`'s `WM_ERASEBKGND` handler (`DoMsgEraseBkgnd`) to pop it. Intercepting `WM_ERASEBKGND` on a `TPageControl` without calling `DefSubclassProc` first leaves `ecDiscard` stuck on the stack and causes subsequent child `TPanel`s (like `pnlNotepadStatus` and `pnlAboutHeader`) to discard their own background erase and paint `#F0F0F0` white! Always call `Result := DefSubclassProc(...)` first on `WM_ERASEBKGND` and only fill when `Result <> 0`. Also handle `WM_PRINTCLIENT` (`$0318`) with dark charcoal (`$0024211E`).
+- **Native Win32 Child Controls**: Recursively apply `SafeAllowDarkModeForWindow` + `SafeSetWindowTheme` (`'DarkMode_CFD'` for `TCustomComboBox`, `'DarkMode_Explorer'` for `TButton`, `TCustomCheckBox`, `TCustomEdit`, `TSynEdit`; `nil` in Light Mode) + `WM_THEMECHANGED` in both `MainForm` (`ApplyWin32ChildControlThemes` + lazy per-tab `ApplyTabChildThemes`) and `PreviewForm` (`ApplyPreviewWin32ChildThemes`). Use `SetPreferredAppMode(3)` (`ForceLight`) in Light Mode so menus/scrollbars stay light even when Windows OS is in Dark Mode.
+- **StatusBar & TreeView Polish**: In `StatusBarGripSubclassProc`, handle `WM_ERASEBKGND` in Dark Mode (prevents 1-frame white flashes when the clock updates) and paint clean dark top/bottom borders and subtle panel dividers over Win95 3D sunken bevels. On `ShellTreeView1` / `ShellTreeViewExplorer`, set `TreeLineColor` and `ExpandSignColor`, support focused vs. unfocused selection via `Node.Selected`, and paint the dark H+V scrollbar dead corner on `WM_NCPAINT` (`TreeViewDarkCornerSubclassProc`).
+- **Force Theme Cache Flush & Explorer Refresh**: Always call `SetWindowPos(..., SWP_FRAMECHANGED)` + `WM_THEMECHANGED` on ListViews, Headers, and TreeViews on theme changes; refresh `ShellListViewExplorer` on interactive toggles.
+
+### 5. LFM Streaming Guard in `SaveAllOptions` (CRITICAL)
+- Controls with `Checked = True` and an `OnChange` handler in `.lfm` (e.g., `cbSubfolders.OnChange = SearchOptionChanged`) fire `OnChange` during LFM `Loaded` **before** `FormCreate` / `LoadAllOptions` runs.
+- **Rule**: `SaveAllOptions` MUST guard `if FLoadingSettings or (not FStartupThemeApplied) or (csLoading in ComponentState) then Exit;` so LFM streaming can never overwrite `AceUtils.ini` with design-time defaults at startup.
 
 
 ---

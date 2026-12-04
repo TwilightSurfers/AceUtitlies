@@ -538,6 +538,10 @@ type
     procedure EnsureListViewHeaderSubclassed(ALV: TCustomListView; ASubclassId: UINT_PTR);
     procedure RefreshListViewTheme(ALV: TCustomListView; ASubclassId: UINT_PTR);
     procedure RefreshTreeViewTheme(ATV: TCustomTreeView);
+    function IsContextMenuRowStale(AIndex: Integer): Boolean;
+    procedure EnsureTabControlSubclassed(APC: TPageControl; ASubclassId: UINT_PTR);
+    procedure ApplyTabChildThemes(ATab: TTabSheet; AForce: Boolean = False);
+    procedure SplitterDarkPaint(Sender: TObject);
     procedure lvContextMenuColumnClick(Sender: TObject; Column: TListColumn);
     procedure lvContextMenuCompare(Sender: TObject; Item1, Item2: TListItem; Data: Integer; var Compare: Integer);
 
@@ -672,6 +676,7 @@ type
     FThemedLVContext: PtrUInt;
     FThemedTVSearch: PtrUInt;
     FThemedTVExplorer: PtrUInt;
+    FTabControlsThemed: array[0..5] of ShortInt;
 
     // Highlighters
     FHighlighterPas: TSynPasSyn;
@@ -1191,7 +1196,7 @@ var
   i: Integer;
   SaveRect: TRect;
 begin
-  if FLoadingSettings then Exit;
+  if FLoadingSettings or (not FStartupThemeApplied) or (csLoading in ComponentState) then Exit;
   Ini := TIniFile.Create(GetIniPath);
   try
     // General Options
@@ -1273,16 +1278,32 @@ const
   SUBCLASS_ID_LVCONTEXT = 104;
   SUBCLASS_ID_MAINFORM = 105;
   SUBCLASS_ID_STATUSBAR = 106;
+  SUBCLASS_ID_LVPARENT_RESULTS = 107;
+  SUBCLASS_ID_LVPARENT_EXPLORER = 108;
+  SUBCLASS_ID_LVPARENT_MEMORY = 109;
+  SUBCLASS_ID_LVPARENT_CONTEXT = 110;
+  SUBCLASS_ID_TAB_MAIN = 111;
+  SUBCLASS_ID_TAB_ABOUT = 112;
+  SUBCLASS_ID_TV_SEARCH = 113;
+  SUBCLASS_ID_TV_EXPLORER = 114;
   HDM_GETITEM_W = $120B;
 
 function MainFormSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
   uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
 function ListViewHeaderSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
   uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
+function ListViewParentSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
+  uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
 function StatusBarGripSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
+  uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
+function TabControlDarkSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
+  uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
+function TreeViewDarkCornerSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
   uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall; forward;
 function SafeSetWindowTheme(hwnd: HWND; pszSubAppName: LPCWSTR; pszSubIdList: LPCWSTR): HRESULT; forward;
 procedure SafeApplyUxThemeDarkMode(hwnd: HWND; ADark: Boolean); forward;
+procedure SafeAllowDarkModeForWindow(hwnd: HWND; ADark: Boolean); forward;
+procedure ApplyWin32ChildControlThemes(AParent: TWinControl; ADark: Boolean); forward;
 {$ENDIF}
 
 procedure TfrmMain.FormCreate(Sender: TObject);
@@ -1574,15 +1595,28 @@ begin
       LoadAboutContent;
   end;
 
-  // Ensure menu bar, page control & status bar dark theme are applied now that handles exist
+  // Ensure menu bar, page control, active tab child controls & status bar dark theme are applied now that handles exist
   ApplyMainMenuTheme(FDarkMode);
   {$IFDEF WINDOWS}
   if PageControl1.HandleAllocated then
   begin
+    SafeAllowDarkModeForWindow(PageControl1.Handle, FDarkMode);
     if FDarkMode then
       SafeSetWindowTheme(PageControl1.Handle, 'DarkMode_Explorer', nil)
     else
       SafeSetWindowTheme(PageControl1.Handle, nil, nil);
+    EnsureTabControlSubclassed(PageControl1, SUBCLASS_ID_TAB_MAIN);
+    PageControl1.Invalidate;
+  end;
+  if pcAboutInfo.HandleAllocated then
+  begin
+    SafeAllowDarkModeForWindow(pcAboutInfo.Handle, FDarkMode);
+    if FDarkMode then
+      SafeSetWindowTheme(pcAboutInfo.Handle, 'DarkMode_Explorer', nil)
+    else
+      SafeSetWindowTheme(pcAboutInfo.Handle, nil, nil);
+    EnsureTabControlSubclassed(pcAboutInfo, SUBCLASS_ID_TAB_ABOUT);
+    pcAboutInfo.Invalidate;
   end;
   if StatusBar1.HandleAllocated then
   begin
@@ -1591,6 +1625,7 @@ begin
     else
       SafeSetWindowTheme(StatusBar1.Handle, nil, nil);
   end;
+  ApplyTabChildThemes(PageControl1.ActivePage, True);
   {$ENDIF}
 end;
 
@@ -1632,12 +1667,34 @@ begin
   end;
   if lvResults.HandleAllocated then
     RemoveWindowSubclass(lvResults.Handle, @ListViewHeaderSubclassProc, SUBCLASS_ID_LVRESULTS);
+  if (lvResults.Parent <> nil) and lvResults.Parent.HandleAllocated then
+    RemoveWindowSubclass(lvResults.Parent.Handle, @ListViewParentSubclassProc, SUBCLASS_ID_LVPARENT_RESULTS);
   if ShellListViewExplorer.HandleAllocated then
     RemoveWindowSubclass(ShellListViewExplorer.Handle, @ListViewHeaderSubclassProc, SUBCLASS_ID_SHELLEXPLORER);
+  if (ShellListViewExplorer.Parent <> nil) and ShellListViewExplorer.Parent.HandleAllocated then
+    RemoveWindowSubclass(ShellListViewExplorer.Parent.Handle, @ListViewParentSubclassProc, SUBCLASS_ID_LVPARENT_EXPLORER);
   if lvMemory.HandleAllocated then
     RemoveWindowSubclass(lvMemory.Handle, @ListViewHeaderSubclassProc, SUBCLASS_ID_LVMEMORY);
+  if (lvMemory.Parent <> nil) and lvMemory.Parent.HandleAllocated then
+    RemoveWindowSubclass(lvMemory.Parent.Handle, @ListViewParentSubclassProc, SUBCLASS_ID_LVPARENT_MEMORY);
   if lvContextMenu.HandleAllocated then
     RemoveWindowSubclass(lvContextMenu.Handle, @ListViewHeaderSubclassProc, SUBCLASS_ID_LVCONTEXT);
+  if (lvContextMenu.Parent <> nil) and lvContextMenu.Parent.HandleAllocated then
+    RemoveWindowSubclass(lvContextMenu.Parent.Handle, @ListViewParentSubclassProc, SUBCLASS_ID_LVPARENT_CONTEXT);
+  if PageControl1.HandleAllocated then
+  begin
+    RemoveProp(PageControl1.Handle, 'AceTabHot');
+    RemoveWindowSubclass(PageControl1.Handle, @TabControlDarkSubclassProc, SUBCLASS_ID_TAB_MAIN);
+  end;
+  if pcAboutInfo.HandleAllocated then
+  begin
+    RemoveProp(pcAboutInfo.Handle, 'AceTabHot');
+    RemoveWindowSubclass(pcAboutInfo.Handle, @TabControlDarkSubclassProc, SUBCLASS_ID_TAB_ABOUT);
+  end;
+  if ShellTreeView1.HandleAllocated then
+    RemoveWindowSubclass(ShellTreeView1.Handle, @TreeViewDarkCornerSubclassProc, SUBCLASS_ID_TV_SEARCH);
+  if ShellTreeViewExplorer.HandleAllocated then
+    RemoveWindowSubclass(ShellTreeViewExplorer.Handle, @TreeViewDarkCornerSubclassProc, SUBCLASS_ID_TV_EXPLORER);
   if StatusBar1.HandleAllocated then
     RemoveWindowSubclass(StatusBar1.Handle, @StatusBarGripSubclassProc, SUBCLASS_ID_STATUSBAR);
   {$ENDIF}
@@ -2181,6 +2238,17 @@ begin
     RecreateWnd(PageControl1);
     if (SavedIndex >= 0) and (SavedIndex < PageControl1.PageCount) then
       PageControl1.ActivePageIndex := SavedIndex;
+    {$IFDEF WINDOWS}
+    if PageControl1.HandleAllocated then
+    begin
+      SafeAllowDarkModeForWindow(PageControl1.Handle, FDarkMode);
+      if FDarkMode then
+        SafeSetWindowTheme(PageControl1.Handle, 'DarkMode_Explorer', nil)
+      else
+        SafeSetWindowTheme(PageControl1.Handle, nil, nil);
+      EnsureTabControlSubclassed(PageControl1, SUBCLASS_ID_TAB_MAIN);
+    end;
+    {$ENDIF}
     PageControl1.Realign;
     PageControl1.Invalidate;
     PageControl1.Repaint;
@@ -2363,7 +2431,7 @@ begin
       if ADark then
         SetAppMode(2) // ForceDark
       else
-        SetAppMode(0); // Default
+        SetAppMode(3); // ForceLight (overrides OS Dark Mode cleanly when user chooses Light)
     end;
 
     AllowDarkWnd := TAllowDarkModeForWindow(GetProcAddress(hUx, MAKEINTRESOURCE(133)));
@@ -2565,53 +2633,121 @@ begin
   Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
 end;
 
-{ The native SysStatus32 size grip (bottom-right drag handle) is drawn with the
-  light theme no matter what SetWindowTheme / dark mode APIs are used. In dark
-  mode, let the control paint normally, then cover the grip square with the
-  status bar color and draw the classic dot triangle in a muted gray. Resizing
-  keeps working because the control's WM_NCHITTEST (HTBOTTOMRIGHT) is untouched. }
+{ The native SysStatus32 size grip (bottom-right drag handle) and Win95-style
+  3D panel bevels (when themed off via SetWindowTheme(' ', ' ')) paint bright
+  light-mode highlights regardless of Dark Mode. In dark mode, let the control
+  paint normally, then paint clean dark top/bottom borders, subtle panel seams,
+  and the dark dot-triangle size grip. Native WM_NCHITTEST is untouched. }
 function StatusBarGripSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
   uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall;
+const
+  ACE_SB_GETRECT = $040A;
 var
   frm: TfrmMain;
-  rc, rGrip, rDot: Windows.RECT;
+  rc, rGrip, rDot, rPanel, rLine: Windows.RECT;
   DC: HDC;
-  BgBrush, DotBrush: HBRUSH;
-  GripSize, DotSize, Pitch, Col, Row: Integer;
+  BgBrush, SepBrush, DotBrush: HBRUSH;
+  GripSize, DotSize, Pitch, Col, Row, p, PanelCnt: Integer;
 begin
-  Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
   frm := TfrmMain(Pointer(dwRefData));
-  if (uMsg <> WM_PAINT) or (frm = nil) or (not frm.FDarkMode) or
-     (not frm.StatusBar1.SizeGrip) or (frm.WindowState = wsMaximized) then
+  if (uMsg = WM_ERASEBKGND) and (frm <> nil) and frm.FDarkMode then
+  begin
+    GetClientRect(hWnd, rc);
+    BgBrush := CreateSolidBrush(ColorToRGB(frm.StatusBar1.Color));
+    Windows.FillRect(HDC(wParam), rc, BgBrush);
+    DeleteObject(BgBrush);
+    Result := 1;
+    Exit;
+  end;
+
+  Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
+  if (uMsg <> WM_PAINT) or (frm = nil) or (not frm.FDarkMode) then
     Exit;
 
   GetClientRect(hWnd, rc);
-  GripSize := rc.Bottom - rc.Top;
-  if GripSize <= 0 then Exit;
-  rGrip := rc;
-  rGrip.Left := rc.Right - GripSize;
+  if (rc.Right <= rc.Left) or (rc.Bottom <= rc.Top) then Exit;
 
   DC := GetDC(hWnd);
   if DC = 0 then Exit;
   BgBrush := CreateSolidBrush(ColorToRGB(frm.StatusBar1.Color));
+  SepBrush := CreateSolidBrush($003C3834);
   DotBrush := CreateSolidBrush($00787878);
   try
-    FillRect(DC, rGrip, BgBrush);
-    // Six dots in a bottom-right triangle, scaled with the bar height (DPI)
-    DotSize := Max(2, GripSize div 11);
-    Pitch := DotSize * 2;
-    for Row := 0 to 2 do
-      for Col := 0 to 2 do
-        if Col + Row >= 2 then
+    // Replace bright top/bottom/left/right Win95 3D sunken edges with clean dark chrome
+    rLine := rc; rLine.Bottom := rLine.Top + 1;
+    Windows.FillRect(DC, rLine, SepBrush);
+    rLine := rc; rLine.Top := rc.Top + 1; rLine.Bottom := rc.Top + 3;
+    Windows.FillRect(DC, rLine, BgBrush);
+    rLine := rc; rLine.Top := rc.Bottom - 2;
+    Windows.FillRect(DC, rLine, BgBrush);
+    rLine := rc; rLine.Right := rc.Left + 2;
+    Windows.FillRect(DC, rLine, BgBrush);
+
+    // Cover bright 3D sunken panel seam borders with clean dark dividers
+    PanelCnt := frm.StatusBar1.Panels.Count;
+    for p := 0 to PanelCnt - 1 do
+    begin
+      FillChar(rPanel, SizeOf(rPanel), 0);
+      if Windows.SendMessage(hWnd, ACE_SB_GETRECT, PtrUInt(p), PtrInt(@rPanel)) <> 0 then
+      begin
+        // Clear 2px top/bottom inside/around panel bevel
+        rLine.Left := rPanel.Left - 2;
+        rLine.Right := rPanel.Right + 2;
+        rLine.Top := rPanel.Top - 1;
+        rLine.Bottom := rPanel.Top + 1;
+        Windows.FillRect(DC, rLine, BgBrush);
+
+        rLine.Top := rPanel.Bottom - 1;
+        rLine.Bottom := rc.Bottom;
+        Windows.FillRect(DC, rLine, BgBrush);
+
+        // Cover the 3D seam between this panel and the next
+        rLine.Left := rPanel.Right - 1;
+        rLine.Right := rPanel.Right + 3;
+        rLine.Top := rc.Top + 1;
+        rLine.Bottom := rc.Bottom;
+        Windows.FillRect(DC, rLine, BgBrush);
+
+        // Draw subtle 1px dark vertical divider between panels
+        if p < PanelCnt - 1 then
         begin
-          rDot.Right := rc.Right - DotSize div 2 - (2 - Col) * Pitch;
-          rDot.Bottom := rc.Bottom - DotSize div 2 - (2 - Row) * Pitch;
-          rDot.Left := rDot.Right - DotSize;
-          rDot.Top := rDot.Bottom - DotSize;
-          FillRect(DC, rDot, DotBrush);
+          rLine.Left := rPanel.Right;
+          rLine.Right := rPanel.Right + 1;
+          rLine.Top := rc.Top + 4;
+          rLine.Bottom := rc.Bottom - 4;
+          Windows.FillRect(DC, rLine, SepBrush);
         end;
+      end;
+    end;
+
+    // Paint dark dot-triangle size grip when not maximized
+    if frm.StatusBar1.SizeGrip and (frm.WindowState <> wsMaximized) then
+    begin
+      GripSize := rc.Bottom - rc.Top;
+      if GripSize > 0 then
+      begin
+        rGrip := rc;
+        rGrip.Top := rc.Top + 1;
+        rGrip.Left := rc.Right - GripSize;
+        Windows.FillRect(DC, rGrip, BgBrush);
+        // Six dots in a bottom-right triangle, scaled with the bar height (DPI)
+        DotSize := Max(2, GripSize div 11);
+        Pitch := DotSize * 2;
+        for Row := 0 to 2 do
+          for Col := 0 to 2 do
+            if Col + Row >= 2 then
+            begin
+              rDot.Right := rc.Right - DotSize div 2 - (2 - Col) * Pitch;
+              rDot.Bottom := rc.Bottom - DotSize div 2 - (2 - Row) * Pitch;
+              rDot.Left := rDot.Right - DotSize;
+              rDot.Top := rDot.Bottom - DotSize;
+              Windows.FillRect(DC, rDot, DotBrush);
+            end;
+      end;
+    end;
   finally
     DeleteObject(DotBrush);
+    DeleteObject(SepBrush);
     DeleteObject(BgBrush);
     ReleaseDC(hWnd, DC);
   end;
@@ -2730,6 +2866,528 @@ begin
 
   Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
 end;
+
+{ Parent WM_NOTIFY subclass for ListViews (lvResults, ShellListViewExplorer,
+  lvMemory, lvContextMenu).
+  CRITICAL: LCL's win32wscustomlistview.inc unconditionally overwrites
+  DrawInfo^.clrTextBk := ColorToRGB(ALV.Canvas.Brush.Color) whenever
+  OnCustomDrawItem / OnCustomDrawSubItem are assigned, which breaks
+  DarkMode_Explorer's alpha-buffered selection highlights and punches opaque
+  #000000 boxes behind every cell's text. By detaching LCL's events and handling
+  NM_CUSTOMDRAW directly here with clrTextBk := CLR_NONE ($FFFFFFFF), native
+  Windows row hover, focused selection, and unfocused selection render
+  seamlessly across the full row with crisp high-contrast text in every column. }
+function ListViewParentSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
+  uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall;
+const
+  ACE_LVM_GETITEMSTATE = $102C;
+  ACE_LVIS_SELECTED    = $0002;
+  ACE_CLR_NONE         = COLORREF($FFFFFFFF);
+var
+  pnmh: PNMHDR;
+  lvcd: PNMLVCustomDraw;
+  frm: TfrmMain;
+  IsTargetLV, IsCtx, IsSel, IsStale: Boolean;
+begin
+  if uMsg = WM_NOTIFY then
+  begin
+    pnmh := PNMHDR(Pointer(lParam));
+    if (pnmh <> nil) and (Integer(pnmh^.code) = -12 {NM_CUSTOMDRAW}) then
+    begin
+      frm := TfrmMain(Pointer(dwRefData));
+      if frm <> nil then
+      begin
+        IsCtx := frm.lvContextMenu.HandleAllocated and (pnmh^.hwndFrom = frm.lvContextMenu.Handle);
+        IsTargetLV := IsCtx or
+          (frm.lvResults.HandleAllocated and (pnmh^.hwndFrom = frm.lvResults.Handle)) or
+          (frm.ShellListViewExplorer.HandleAllocated and (pnmh^.hwndFrom = frm.ShellListViewExplorer.Handle)) or
+          (frm.lvMemory.HandleAllocated and (pnmh^.hwndFrom = frm.lvMemory.Handle));
+
+        if IsTargetLV then
+        begin
+          // In Light Mode, leave non-ContextMenu ListViews 100% pure native Windows Explorer
+          if (not frm.FDarkMode) and (not IsCtx) then
+          begin
+            Result := CDRF_DODEFAULT;
+            Exit;
+          end;
+
+          lvcd := PNMLVCustomDraw(Pointer(lParam));
+          case lvcd^.nmcd.dwDrawStage of
+            CDDS_PREPAINT:
+              begin
+                Result := CDRF_NOTIFYITEMDRAW;
+                Exit;
+              end;
+            CDDS_ITEMPREPAINT:
+              begin
+                if frm.FDarkMode then
+                begin
+                  Result := CDRF_NOTIFYSUBITEMDRAW;
+                  Exit;
+                end
+                else
+                begin
+                  // Light Mode Context Menu: tint STALE rows crimson with transparent text bg
+                  if IsCtx and frm.IsContextMenuRowStale(Integer(lvcd^.nmcd.dwItemSpec)) then
+                  begin
+                    lvcd^.clrText := $000000C8;
+                    lvcd^.clrTextBk := ACE_CLR_NONE;
+                    Result := CDRF_NEWFONT;
+                  end
+                  else
+                    Result := CDRF_DODEFAULT;
+                  Exit;
+                end;
+              end;
+            CDDS_ITEMPREPAINT or CDDS_SUBITEM:
+              begin
+                // Always keep text background transparent so full-row highlight has ZERO cell cutouts
+                lvcd^.clrTextBk := ACE_CLR_NONE;
+
+                // Query authoritative row selection state (uItemState often omits CDIS_SELECTED on subitems)
+                IsSel := (Windows.SendMessage(pnmh^.hwndFrom, ACE_LVM_GETITEMSTATE,
+                           PtrUInt(lvcd^.nmcd.dwItemSpec), PtrInt(ACE_LVIS_SELECTED)) and ACE_LVIS_SELECTED) <> 0;
+                IsStale := IsCtx and frm.IsContextMenuRowStale(Integer(lvcd^.nmcd.dwItemSpec));
+
+                if IsStale then
+                begin
+                  if IsSel then
+                    lvcd^.clrText := $00B8B8FF  // Bright legible light-coral on selection
+                  else
+                    lvcd^.clrText := $008080FF; // Crisp coral-red on dark background
+                end
+                else if IsSel then
+                  lvcd^.clrText := $00FFFFFF    // Crisp white across ALL columns on selected row
+                else if lvcd^.iSubItem = 0 then
+                  lvcd^.clrText := $00F0F0F0    // Primary item column
+                else
+                  lvcd^.clrText := $00D0D0D0;   // Metadata subitems
+
+                Result := CDRF_NEWFONT;
+                Exit;
+              end;
+          end;
+        end;
+      end;
+    end;
+  end;
+
+  Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
+end;
+
+{ Custom dark-mode painter for SysTabControl32 (PageControl1 and pcAboutInfo).
+  Win32 SysTabControl32 has no native dark visual style; in dark mode we paint
+  clean charcoal tabs with icons, hover states, and an active accent bar, while
+  in light mode we pass straight through to native Windows rendering. }
+type
+  TAceTCItemW = record
+    mask: UINT;
+    dwState: DWORD;
+    dwStateMask: DWORD;
+    pszText: PWideChar;
+    cchTextMax: Integer;
+    iImage: Integer;
+    lParam: LPARAM;
+  end;
+
+function TabControlDarkSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
+  uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall;
+const
+  ACE_TCM_GETIMAGELIST = $1302;
+  ACE_TCM_GETITEMCOUNT = $1304;
+  ACE_TCM_GETITEMRECT  = $130A;
+  ACE_TCM_GETCURSEL    = $130B;
+  ACE_TCM_GETITEMW     = $133C;
+  ACE_TCIF_TEXT        = $0001;
+  ACE_TCIF_IMAGE       = $0002;
+  ACE_DT_HIDEPREFIX    = $00100000;
+  DARK_TAB_STRIP_BG    = $001C1917;
+  DARK_TAB_NORMAL_BG   = $0023201D;
+  DARK_TAB_HOT_BG      = $00322E2A;
+  DARK_TAB_ACTIVE_BG   = $002D2925;
+  DARK_TAB_BORDER      = $003C3834;
+  DARK_TAB_ACTIVE_BDR  = $00504A44;
+  DARK_TAB_ACCENT      = $00D69C56; // Steel blue accent bar on active tab
+  DARK_TAB_TEXT        = $00C2C2C2;
+  DARK_TAB_HOT_TEXT    = $00F0F0F0;
+  DARK_TAB_ACTIVE_TEXT = $00FFFFFF;
+var
+  frm: TfrmMain;
+  PS: PAINTSTRUCT;
+  ClientRc, TabRc, FillRc, LineRc, TextRc, CalcRc, StripRc: Windows.RECT;
+  MemDC: HDC;
+  MemBmp, OldBmp: HBITMAP;
+  hFillBrush, hBorderBrush, hAccentBrush: HBRUSH;
+  hFont, OldFont: HGDIOBJ;
+  hImgList: HIMAGELIST;
+  TabCount, CurSel, HotIdx, OldHot, i, IconW, IconH, TextW, TotalW, DrawX, IconY: Integer;
+  Pt: Windows.TPoint;
+  TME: TTrackMouseEvent;
+  Item: TAceTCItemW;
+  Buf: array[0..255] of WideChar;
+  StripBottom: Integer;
+  IsButtonStyle: Boolean;
+begin
+  frm := TfrmMain(Pointer(dwRefData));
+  if (frm = nil) or (not frm.FDarkMode) then
+  begin
+    Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    Exit;
+  end;
+
+  case uMsg of
+    WM_ERASEBKGND:
+      begin
+        // CRITICAL: Always invoke DefSubclassProc first so Lazarus LCL's
+        // win32callback.inc DoMsgEraseBkgnd pops any pending ecDiscard entry
+        // pushed by a child TTabSheet onto the global EraseBkgndStack!
+        Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if Result <> 0 then
+        begin
+          GetClientRect(hWnd, ClientRc);
+          hFillBrush := CreateSolidBrush(DARK_TAB_STRIP_BG);
+          Windows.FillRect(HDC(wParam), ClientRc, hFillBrush);
+          DeleteObject(hFillBrush);
+          Result := 1;
+        end;
+        Exit;
+      end;
+
+    $0318 {WM_PRINTCLIENT}:
+      begin
+        // Called by UxTheme DrawThemeParentBackground for child panels/labels on TabSheets;
+        // paint dark panel charcoal instead of native light TABP_BODY white!
+        GetClientRect(hWnd, ClientRc);
+        hFillBrush := CreateSolidBrush($0024211E);
+        Windows.FillRect(HDC(wParam), ClientRc, hFillBrush);
+        DeleteObject(hFillBrush);
+        Result := 0;
+        Exit;
+      end;
+
+    WM_MOUSEMOVE:
+      begin
+        FillChar(TME, SizeOf(TME), 0);
+        TME.cbSize := SizeOf(TME);
+        TME.dwFlags := TME_LEAVE;
+        TME.hwndTrack := hWnd;
+        Windows.TrackMouseEvent(@TME);
+
+        Pt.X := SmallInt(lParam and $FFFF);
+        Pt.Y := SmallInt((lParam shr 16) and $FFFF);
+        TabCount := Windows.SendMessage(hWnd, ACE_TCM_GETITEMCOUNT, 0, 0);
+        HotIdx := -1;
+        StripBottom := 36;
+        for i := 0 to TabCount - 1 do
+        begin
+          if Windows.SendMessage(hWnd, ACE_TCM_GETITEMRECT, PtrUInt(i), PtrInt(@TabRc)) <> 0 then
+          begin
+            if TabRc.Bottom + 4 > StripBottom then
+              StripBottom := TabRc.Bottom + 4;
+            if PtInRect(TabRc, Pt) then
+              HotIdx := i;
+          end;
+        end;
+        OldHot := Integer(GetProp(hWnd, 'AceTabHot')) - 1;
+        if HotIdx <> OldHot then
+        begin
+          SetProp(hWnd, 'AceTabHot', HANDLE(PtrInt(HotIdx + 1)));
+          GetClientRect(hWnd, StripRc);
+          StripRc.Bottom := StripBottom;
+          InvalidateRect(hWnd, @StripRc, False);
+        end;
+      end;
+
+    WM_MOUSELEAVE:
+      begin
+        OldHot := Integer(GetProp(hWnd, 'AceTabHot')) - 1;
+        if OldHot <> -1 then
+        begin
+          SetProp(hWnd, 'AceTabHot', 0);
+          GetClientRect(hWnd, StripRc);
+          StripRc.Bottom := 48;
+          InvalidateRect(hWnd, @StripRc, False);
+        end;
+      end;
+
+    WM_PAINT:
+      begin
+        BeginPaint(hWnd, PS);
+        try
+          GetClientRect(hWnd, ClientRc);
+          if (ClientRc.Right > ClientRc.Left) and (ClientRc.Bottom > ClientRc.Top) then
+          begin
+            MemDC := CreateCompatibleDC(PS.hdc);
+            MemBmp := CreateCompatibleBitmap(PS.hdc, ClientRc.Right - ClientRc.Left, ClientRc.Bottom - ClientRc.Top);
+            OldBmp := SelectObject(MemDC, MemBmp);
+            try
+              // Base fill for the tab strip & frame
+              hFillBrush := CreateSolidBrush(DARK_TAB_STRIP_BG);
+              Windows.FillRect(MemDC, ClientRc, hFillBrush);
+              DeleteObject(hFillBrush);
+
+              TabCount := Windows.SendMessage(hWnd, ACE_TCM_GETITEMCOUNT, 0, 0);
+              CurSel := Windows.SendMessage(hWnd, ACE_TCM_GETCURSEL, 0, 0);
+              hImgList := HIMAGELIST(Windows.SendMessage(hWnd, ACE_TCM_GETIMAGELIST, 0, 0));
+              HotIdx := Integer(GetProp(hWnd, 'AceTabHot')) - 1;
+              IsButtonStyle := (GetWindowLong(hWnd, GWL_STYLE) and TCS_BUTTONS) <> 0;
+
+              hFont := HGDIOBJ(Pointer(Windows.SendMessage(hWnd, WM_GETFONT, 0, 0)));
+              if hFont <> 0 then
+                OldFont := SelectObject(MemDC, hFont)
+              else
+                OldFont := SelectObject(MemDC, GetStockObject(DEFAULT_GUI_FONT));
+
+              // Determine strip bottom so we can draw a clean horizontal baseline under all tabs
+              StripBottom := 0;
+              for i := 0 to TabCount - 1 do
+                if Windows.SendMessage(hWnd, ACE_TCM_GETITEMRECT, PtrUInt(i), PtrInt(@TabRc)) <> 0 then
+                  if TabRc.Bottom > StripBottom then
+                    StripBottom := TabRc.Bottom;
+
+              hBorderBrush := CreateSolidBrush(DARK_TAB_BORDER);
+              hAccentBrush := CreateSolidBrush(DARK_TAB_ACCENT);
+              try
+                if StripBottom > 0 then
+                begin
+                  LineRc := ClientRc;
+                  LineRc.Top := StripBottom;
+                  LineRc.Bottom := StripBottom + 1;
+                  Windows.FillRect(MemDC, LineRc, hBorderBrush);
+                end;
+
+                SetBkMode(MemDC, Windows.TRANSPARENT);
+
+                for i := 0 to TabCount - 1 do
+                begin
+                  if Windows.SendMessage(hWnd, ACE_TCM_GETITEMRECT, PtrUInt(i), PtrInt(@TabRc)) = 0 then
+                    Continue;
+
+                  FillRc := TabRc;
+                  if IsButtonStyle then
+                    InflateRect(FillRc, -1, -1)
+                  else if i = CurSel then
+                  begin
+                    // Active classic tab connects seamlessly to the content area below
+                    Inc(FillRc.Bottom, 1);
+                  end;
+
+                  // Tab fill
+                  if i = CurSel then
+                    hFillBrush := CreateSolidBrush(DARK_TAB_ACTIVE_BG)
+                  else if i = HotIdx then
+                    hFillBrush := CreateSolidBrush(DARK_TAB_HOT_BG)
+                  else
+                    hFillBrush := CreateSolidBrush(DARK_TAB_NORMAL_BG);
+                  Windows.FillRect(MemDC, FillRc, hFillBrush);
+                  DeleteObject(hFillBrush);
+
+                  // Subtle dark border around tab
+                  if i = CurSel then
+                  begin
+                    DeleteObject(hBorderBrush);
+                    hBorderBrush := CreateSolidBrush(DARK_TAB_ACTIVE_BDR);
+                  end;
+                  // Left border
+                  LineRc := FillRc; LineRc.Right := LineRc.Left + 1;
+                  Windows.FillRect(MemDC, LineRc, hBorderBrush);
+                  // Right border
+                  LineRc := FillRc; LineRc.Left := LineRc.Right - 1;
+                  Windows.FillRect(MemDC, LineRc, hBorderBrush);
+                  // Top border (or crisp 2px accent bar on selected tab!)
+                  if i = CurSel then
+                  begin
+                    LineRc := FillRc; LineRc.Bottom := LineRc.Top + 2;
+                    Windows.FillRect(MemDC, LineRc, hAccentBrush);
+                  end
+                  else
+                  begin
+                    LineRc := FillRc; LineRc.Bottom := LineRc.Top + 1;
+                    Windows.FillRect(MemDC, LineRc, hBorderBrush);
+                  end;
+                  // Bottom border for button styles or inactive tabs
+                  if IsButtonStyle or (i <> CurSel) then
+                  begin
+                    LineRc := FillRc; LineRc.Top := LineRc.Bottom - 1;
+                    Windows.FillRect(MemDC, LineRc, hBorderBrush);
+                  end;
+                  if i = CurSel then
+                  begin
+                    DeleteObject(hBorderBrush);
+                    hBorderBrush := CreateSolidBrush(DARK_TAB_BORDER);
+                  end;
+
+                  // Query tab text & icon index
+                  FillChar(Buf, SizeOf(Buf), 0);
+                  FillChar(Item, SizeOf(Item), 0);
+                  Item.mask := ACE_TCIF_TEXT or ACE_TCIF_IMAGE;
+                  Item.pszText := @Buf[0];
+                  Item.cchTextMax := High(Buf);
+                  Item.iImage := -1;
+                  Windows.SendMessageW(hWnd, ACE_TCM_GETITEMW, PtrUInt(i), PtrInt(@Item));
+
+                  if i = CurSel then
+                    SetTextColor(MemDC, DARK_TAB_ACTIVE_TEXT)
+                  else if i = HotIdx then
+                    SetTextColor(MemDC, DARK_TAB_HOT_TEXT)
+                  else
+                    SetTextColor(MemDC, DARK_TAB_TEXT);
+
+                  IconW := 0;
+                  IconH := 0;
+                  if (hImgList <> 0) and (Item.iImage >= 0) then
+                    ImageList_GetIconSize(hImgList, IconW, IconH);
+
+                  // Measure text to center icon + label cleanly inside the tab
+                  CalcRc := FillRc;
+                  DrawTextW(MemDC, Buf, -1, @CalcRc, DT_CALCRECT or DT_SINGLELINE or ACE_DT_HIDEPREFIX);
+                  TextW := CalcRc.Right - CalcRc.Left;
+
+                  if (IconW > 0) and (IconH > 0) then
+                  begin
+                    TotalW := IconW + 5 + TextW;
+                    DrawX := FillRc.Left + Max(6, ((FillRc.Right - FillRc.Left) - TotalW) div 2);
+                    IconY := FillRc.Top + ((FillRc.Bottom - FillRc.Top) - IconH) div 2;
+                    ImageList_Draw(hImgList, Item.iImage, MemDC, DrawX, IconY, ILD_TRANSPARENT);
+
+                    TextRc := FillRc;
+                    TextRc.Left := DrawX + IconW + 5;
+                    Dec(TextRc.Right, 4);
+                    DrawTextW(MemDC, Buf, -1, @TextRc,
+                      DT_LEFT or DT_VCENTER or DT_SINGLELINE or DT_END_ELLIPSIS or ACE_DT_HIDEPREFIX);
+                  end
+                  else
+                  begin
+                    TextRc := FillRc;
+                    Inc(TextRc.Left, 6);
+                    Dec(TextRc.Right, 6);
+                    DrawTextW(MemDC, Buf, -1, @TextRc,
+                      DT_CENTER or DT_VCENTER or DT_SINGLELINE or DT_END_ELLIPSIS or ACE_DT_HIDEPREFIX);
+                  end;
+                end;
+              finally
+                DeleteObject(hAccentBrush);
+                DeleteObject(hBorderBrush);
+              end;
+
+              if OldFont <> 0 then
+                SelectObject(MemDC, OldFont);
+
+              BitBlt(PS.hdc, PS.rcPaint.Left, PS.rcPaint.Top,
+                PS.rcPaint.Right - PS.rcPaint.Left, PS.rcPaint.Bottom - PS.rcPaint.Top,
+                MemDC, PS.rcPaint.Left, PS.rcPaint.Top, SRCCOPY);
+            finally
+              SelectObject(MemDC, OldBmp);
+              DeleteObject(MemBmp);
+              DeleteDC(MemDC);
+            end;
+          end;
+        finally
+          EndPaint(hWnd, PS);
+        end;
+        Result := 0;
+        Exit;
+      end;
+  end;
+
+  Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
+end;
+
+{ Covers the bright Win32 COLOR_BTNFACE dead corner between horizontal and
+  vertical scrollbars on LCL custom-drawn TreeViews in Dark Mode. }
+function TreeViewDarkCornerSubclassProc(hWnd: HWND; uMsg: UINT; wParam: WPARAM; lParam: LPARAM;
+  uISubClass: UINT_PTR; dwRefData: DWORD_PTR): LRESULT; stdcall;
+var
+  frm: TfrmMain;
+  Style: LONG;
+  WndRc, CornerRc: Windows.RECT;
+  DC: HDC;
+  hCornerBrush: HBRUSH;
+  CxV, CyH, Bdr: Integer;
+begin
+  Result := DefSubclassProc(hWnd, uMsg, wParam, lParam);
+  frm := TfrmMain(Pointer(dwRefData));
+  if (uMsg <> WM_NCPAINT) or (frm = nil) or (not frm.FDarkMode) then
+    Exit;
+
+  Style := GetWindowLong(hWnd, GWL_STYLE);
+  if (Style and (WS_HSCROLL or WS_VSCROLL)) <> (WS_HSCROLL or WS_VSCROLL) then
+    Exit;
+
+  GetWindowRect(hWnd, WndRc);
+  CxV := GetSystemMetrics(SM_CXVSCROLL);
+  CyH := GetSystemMetrics(SM_CYHSCROLL);
+  if (GetWindowLong(hWnd, GWL_EXSTYLE) and WS_EX_CLIENTEDGE) <> 0 then
+    Bdr := GetSystemMetrics(SM_CXEDGE)
+  else if (Style and WS_BORDER) <> 0 then
+    Bdr := GetSystemMetrics(SM_CXBORDER)
+  else
+    Bdr := 0;
+
+  CornerRc.Right := (WndRc.Right - WndRc.Left) - Bdr;
+  CornerRc.Bottom := (WndRc.Bottom - WndRc.Top) - Bdr;
+  CornerRc.Left := CornerRc.Right - CxV;
+  CornerRc.Top := CornerRc.Bottom - CyH;
+  if (CornerRc.Right <= CornerRc.Left) or (CornerRc.Bottom <= CornerRc.Top) then
+    Exit;
+
+  DC := GetWindowDC(hWnd);
+  if DC <> 0 then
+  begin
+    hCornerBrush := CreateSolidBrush($002D2925);
+    Windows.FillRect(DC, CornerRc, hCornerBrush);
+    DeleteObject(hCornerBrush);
+    ReleaseDC(hWnd, DC);
+  end;
+end;
+
+{ Recursively applies native Windows 10/11 DarkMode_Explorer / DarkMode_CFD
+  visual themes to standard Win32 child controls (buttons, comboboxes, edits,
+  memos, checkboxes, SynEdit scrollbars) without creating unallocated handles. }
+procedure ApplyWin32ChildControlThemes(AParent: TWinControl; ADark: Boolean);
+var
+  i: Integer;
+  Ctrl: TControl;
+  WC: TWinControl;
+begin
+  if AParent = nil then Exit;
+  for i := 0 to AParent.ControlCount - 1 do
+  begin
+    Ctrl := AParent.Controls[i];
+    if not (Ctrl is TWinControl) then Continue;
+    WC := TWinControl(Ctrl);
+
+    if WC.HandleAllocated then
+    begin
+      if WC is TCustomComboBox then
+      begin
+        SafeAllowDarkModeForWindow(WC.Handle, ADark);
+        if ADark then
+          SafeSetWindowTheme(WC.Handle, 'DarkMode_CFD', nil)
+        else
+          SafeSetWindowTheme(WC.Handle, nil, nil);
+        Windows.SendMessage(WC.Handle, $031A {WM_THEMECHANGED}, 0, 0);
+        WC.Invalidate;
+      end
+      else if (WC is TButton) or (WC is TCustomCheckBox) or
+              (WC is TCustomEdit) or (WC is TSynEdit) then
+      begin
+        SafeAllowDarkModeForWindow(WC.Handle, ADark);
+        if ADark then
+          SafeSetWindowTheme(WC.Handle, 'DarkMode_Explorer', nil)
+        else
+          SafeSetWindowTheme(WC.Handle, nil, nil);
+        Windows.SendMessage(WC.Handle, $031A {WM_THEMECHANGED}, 0, 0);
+        WC.Invalidate;
+      end;
+    end;
+
+    // Recurse into containers (panels, tabsheets, nested pagecontrols)
+    if (WC is TCustomPanel) or (WC is TTabSheet) or (WC is TPageControl) then
+      ApplyWin32ChildControlThemes(WC, ADark);
+  end;
+end;
 {$ENDIF}
 
 procedure ApplyCheckBoxTheme(ACB: TCheckBox; ADark: Boolean; APanelColor, ATextColor: TColor);
@@ -2742,6 +3400,7 @@ begin
   {$IFDEF WINDOWS}
   if ACB.HandleAllocated then
   begin
+    SafeAllowDarkModeForWindow(ACB.Handle, ADark);
     if ADark then
       SafeSetWindowTheme(ACB.Handle, 'DarkMode_Explorer', nil)
     else
@@ -2922,6 +3581,8 @@ begin
   FThemedLVContext := 0;
   FThemedTVSearch := 0;
   FThemedTVExplorer := 0;
+  for i := Low(FTabControlsThemed) to High(FTabControlsThemed) do
+    FTabControlsThemed[i] := -1;
 
   LockRedraw := False;
   {$IFDEF WINDOWS}
@@ -2995,11 +3656,25 @@ begin
   pnlNotepadStatus.Color := HeaderBg;
   pnlNotepadStatus.Font.Color := TextColor;
 
-  // Splitters
+  // Splitters (custom clean dark bar in dark mode so default light-mode grip dots don't glare)
   splMain.Color := PanelColor;
   splMemPreview.Color := PanelColor;
   splMemoryNotes.Color := PanelColor;
   splExplorer.Color := PanelColor;
+  if ADark then
+  begin
+    splMain.OnPaint := @SplitterDarkPaint;
+    splMemPreview.OnPaint := @SplitterDarkPaint;
+    splMemoryNotes.OnPaint := @SplitterDarkPaint;
+    splExplorer.OnPaint := @SplitterDarkPaint;
+  end
+  else
+  begin
+    splMain.OnPaint := nil;
+    splMemPreview.OnPaint := nil;
+    splMemoryNotes.OnPaint := nil;
+    splExplorer.OnPaint := nil;
+  end;
 
   // TabSheets & PageControls
   PageControl1.Font.Color := TextColor;
@@ -3104,20 +3779,43 @@ begin
   else
     ApplyLabelTheme(lblRemapHelp, clGray);
 
-  // About Tab
+  // About Tab (flat elevated dark cards in Dark Mode instead of bright 3D bvRaised borders)
   pnlAboutHeader.Color := HeaderBg;
   pnlAboutHeader.Font.Color := TextColor;
-  pnlAboutLinks.Color := HeaderBg;
-  pnlAboutLinks.Font.Color := TextColor;
-  pnlLinkWeb.Color := PanelColor;
+  if ADark then
+  begin
+    pnlAboutLinks.Color := PanelColor;
+    pnlAboutLinks.Font.Color := TextColor;
+    pnlLinkWeb.Color := HeaderBg;
+    pnlLinkWeb.BevelOuter := bvNone;
+    pnlLinkFavAmp.Color := HeaderBg;
+    pnlLinkFavAmp.BevelOuter := bvNone;
+    pnlLinkRankGalactic.Color := HeaderBg;
+    pnlLinkRankGalactic.BevelOuter := bvNone;
+    pnlLinkX.Color := HeaderBg;
+    pnlLinkX.BevelOuter := bvNone;
+    pnlLinkGithub.Color := HeaderBg;
+    pnlLinkGithub.BevelOuter := bvNone;
+  end
+  else
+  begin
+    pnlAboutLinks.Color := HeaderBg;
+    pnlAboutLinks.Font.Color := TextColor;
+    pnlLinkWeb.Color := PanelColor;
+    pnlLinkWeb.BevelOuter := bvRaised;
+    pnlLinkFavAmp.Color := PanelColor;
+    pnlLinkFavAmp.BevelOuter := bvRaised;
+    pnlLinkRankGalactic.Color := PanelColor;
+    pnlLinkRankGalactic.BevelOuter := bvRaised;
+    pnlLinkX.Color := PanelColor;
+    pnlLinkX.BevelOuter := bvRaised;
+    pnlLinkGithub.Color := PanelColor;
+    pnlLinkGithub.BevelOuter := bvRaised;
+  end;
   pnlLinkWeb.Font.Color := TextColor;
-  pnlLinkFavAmp.Color := PanelColor;
   pnlLinkFavAmp.Font.Color := TextColor;
-  pnlLinkRankGalactic.Color := PanelColor;
   pnlLinkRankGalactic.Font.Color := TextColor;
-  pnlLinkX.Color := PanelColor;
   pnlLinkX.Font.Color := TextColor;
-  pnlLinkGithub.Color := PanelColor;
   pnlLinkGithub.Font.Color := TextColor;
 
   if ADark then
@@ -3244,8 +3942,12 @@ begin
     ShellTreeViewExplorer.Options := ShellTreeViewExplorer.Options - [tvoThemedDraw];
     ShellTreeView1.SelectionColor := $006B4D2B;
     ShellTreeView1.SelectionFontColor := clWhite;
+    ShellTreeView1.TreeLineColor := $004A4642;
+    ShellTreeView1.ExpandSignColor := $00B0B0B0;
     ShellTreeViewExplorer.SelectionColor := $006B4D2B;
     ShellTreeViewExplorer.SelectionFontColor := clWhite;
+    ShellTreeViewExplorer.TreeLineColor := $004A4642;
+    ShellTreeViewExplorer.ExpandSignColor := $00B0B0B0;
 
     ShellTreeView1.OnCustomDrawItem := @ShellTreeViewCustomDrawItem;
     ShellTreeViewExplorer.OnCustomDrawItem := @ShellTreeViewCustomDrawItem;
@@ -3256,8 +3958,12 @@ begin
     ShellTreeViewExplorer.Options := ShellTreeViewExplorer.Options + [tvoThemedDraw];
     ShellTreeView1.SelectionColor := clHighlight;
     ShellTreeView1.SelectionFontColor := clHighlightText;
+    ShellTreeView1.TreeLineColor := clWindowFrame;
+    ShellTreeView1.ExpandSignColor := clWindowFrame;
     ShellTreeViewExplorer.SelectionColor := clHighlight;
     ShellTreeViewExplorer.SelectionFontColor := clHighlightText;
+    ShellTreeViewExplorer.TreeLineColor := clWindowFrame;
+    ShellTreeViewExplorer.ExpandSignColor := clWindowFrame;
 
     ShellTreeView1.OnCustomDrawItem := nil;
     ShellTreeViewExplorer.OnCustomDrawItem := nil;
@@ -3265,13 +3971,29 @@ begin
 
   lvResults.Color := EditBg;
   lvResults.Font.Color := TextColor;
+  lvResults.GridLines := not ADark;
   ShellListViewExplorer.Color := EditBg;
   ShellListViewExplorer.Font.Color := TextColor;
   lvMemory.Color := EditBg;
   lvMemory.Font.Color := TextColor;
+  lvMemory.GridLines := not ADark;
   lvContextMenu.Color := EditBg;
   lvContextMenu.Font.Color := TextColor;
+  lvContextMenu.GridLines := not ADark;
 
+  // Keep LCL's OnCustomDrawItem/SubItem detached on Windows so LCL never forces
+  // an opaque clrTextBk over DarkMode_Explorer row highlights; item/subitem text
+  // colors are handled directly in ListViewParentSubclassProc with CLR_NONE.
+  {$IFDEF WINDOWS}
+  lvResults.OnCustomDrawItem := nil;
+  lvResults.OnCustomDrawSubItem := nil;
+  TShellListViewCracker(ShellListViewExplorer).OnCustomDrawItem := nil;
+  TShellListViewCracker(ShellListViewExplorer).OnCustomDrawSubItem := nil;
+  lvMemory.OnCustomDrawItem := nil;
+  lvMemory.OnCustomDrawSubItem := nil;
+  lvContextMenu.OnCustomDrawItem := nil;
+  lvContextMenu.OnCustomDrawSubItem := nil;
+  {$ELSE}
   if ADark then
   begin
     lvResults.OnCustomDrawItem := @ListViewCustomDrawItem;
@@ -3294,6 +4016,7 @@ begin
     lvContextMenu.OnCustomDrawItem := @lvContextMenuCustomDrawItem;
     lvContextMenu.OnCustomDrawSubItem := nil;
   end;
+  {$ENDIF}
 
   {$IFDEF WINDOWS}
   RefreshListViewTheme(lvResults, SUBCLASS_ID_LVRESULTS);
@@ -3310,21 +4033,29 @@ begin
     RefreshExplorerView;
   end;
 
-  if cmbSyntax.HandleAllocated then
-    if ADark then
-      SafeSetWindowTheme(cmbSyntax.Handle, 'DarkMode_CFD', nil)
-    else
-      SafeSetWindowTheme(cmbSyntax.Handle, nil, nil);
-  if cmbMemoryLimit.HandleAllocated then
-    if ADark then
-      SafeSetWindowTheme(cmbMemoryLimit.Handle, 'DarkMode_CFD', nil)
-    else
-      SafeSetWindowTheme(cmbMemoryLimit.Handle, nil, nil);
   if PageControl1.HandleAllocated then
+  begin
+    SafeAllowDarkModeForWindow(PageControl1.Handle, ADark);
     if ADark then
       SafeSetWindowTheme(PageControl1.Handle, 'DarkMode_Explorer', nil)
     else
       SafeSetWindowTheme(PageControl1.Handle, nil, nil);
+    EnsureTabControlSubclassed(PageControl1, SUBCLASS_ID_TAB_MAIN);
+    PageControl1.Invalidate;
+  end;
+  if pcAboutInfo.HandleAllocated then
+  begin
+    SafeAllowDarkModeForWindow(pcAboutInfo.Handle, ADark);
+    if ADark then
+      SafeSetWindowTheme(pcAboutInfo.Handle, 'DarkMode_Explorer', nil)
+    else
+      SafeSetWindowTheme(pcAboutInfo.Handle, nil, nil);
+    EnsureTabControlSubclassed(pcAboutInfo, SUBCLASS_ID_TAB_ABOUT);
+    pcAboutInfo.Invalidate;
+  end;
+
+  // Apply native dark/light visual themes to all buttons, combos, edits, memos, panels & SynEdit scrollbars
+  ApplyWin32ChildControlThemes(Self, ADark);
   {$ENDIF}
 
   // SynEdit
@@ -3333,14 +4064,22 @@ begin
     SynEdit1.Font.Color := FCustomFontColor
   else
     SynEdit1.Font.Color := TextColor;
-  SynEdit1.SelectedColor.Background := $006B4D2B;
-  SynEdit1.SelectedColor.Foreground := clWhite;
+  if ADark then
+  begin
+    SynEdit1.SelectedColor.Background := $006B4D2B;
+    SynEdit1.SelectedColor.Foreground := clWhite;
+  end
+  else
+  begin
+    SynEdit1.SelectedColor.Background := clHighlight;
+    SynEdit1.SelectedColor.Foreground := clHighlightText;
+  end;
   ApplySynEditGutterTheme(SynEdit1, ADark, GutterBg);
 
   ApplyHighlighterTheme(ADark);
   ApplyMainMenuTheme(ADark);
 
-  if Assigned(frmPreview) and frmPreview.Visible then
+  if Assigned(frmPreview) and (frmPreview.Visible or frmPreview.HandleAllocated) then
     frmPreview.ApplyTheme(ADark);
   finally
     {$IFDEF WINDOWS}
@@ -4035,7 +4774,7 @@ end;
 
 procedure TfrmMain.SearchOptionChanged(Sender: TObject);
 begin
-  if not FLoadingSettings then
+  if (not FLoadingSettings) and FStartupThemeApplied and (not (csLoading in ComponentState)) then
     SaveAllOptions;
 end;
 
@@ -4389,8 +5128,21 @@ begin
   begin
     if not FAboutLoaded then
       LoadAboutContent;
+    {$IFDEF WINDOWS}
+    if pcAboutInfo.HandleAllocated then
+    begin
+      SafeAllowDarkModeForWindow(pcAboutInfo.Handle, FDarkMode);
+      if FDarkMode then
+        SafeSetWindowTheme(pcAboutInfo.Handle, 'DarkMode_Explorer', nil)
+      else
+        SafeSetWindowTheme(pcAboutInfo.Handle, nil, nil);
+      EnsureTabControlSubclassed(pcAboutInfo, SUBCLASS_ID_TAB_ABOUT);
+      pcAboutInfo.Invalidate;
+    end;
+    {$ENDIF}
   end;
   {$IFDEF WINDOWS}
+  ApplyTabChildThemes(PageControl1.ActivePage);
   if PageControl1.ActivePage = tabContextMenu then
   begin
     RefreshListViewTheme(lvContextMenu, SUBCLASS_ID_LVCONTEXT);
@@ -4753,6 +5505,8 @@ end;
 
 procedure TfrmMain.ShellTreeViewCustomDrawItem(Sender: TCustomTreeView;
   Node: TTreeNode; State: TCustomDrawState; var DefaultDraw: Boolean);
+var
+  IsSelectedNode: Boolean;
 begin
   if not FDarkMode then
   begin
@@ -4760,9 +5514,13 @@ begin
     Exit;
   end;
 
-  if cdsSelected in State then
+  IsSelectedNode := (cdsSelected in State) or ((Node <> nil) and Node.Selected);
+  if IsSelectedNode then
   begin
-    Sender.Canvas.Brush.Color := $006B4D2B;
+    if Sender.Focused then
+      Sender.Canvas.Brush.Color := $006B4D2B
+    else
+      Sender.Canvas.Brush.Color := $004A3F35; // Muted unfocused selection
     Sender.Canvas.Font.Color := clWhite;
   end
   else
@@ -4773,11 +5531,98 @@ begin
   DefaultDraw := True;
 end;
 
-procedure TfrmMain.EnsureListViewHeaderSubclassed(ALV: TCustomListView; ASubclassId: UINT_PTR);
+function TfrmMain.IsContextMenuRowStale(AIndex: Integer): Boolean;
+var
+  Item: TListItem;
+begin
+  Result := False;
+  if (lvContextMenu = nil) or (AIndex < 0) or (AIndex >= lvContextMenu.Items.Count) then
+    Exit;
+  Item := lvContextMenu.Items[AIndex];
+  Result := (Item <> nil) and (Item.SubItems.Count >= 4) and (Pos('STALE', Item.SubItems[3]) > 0);
+end;
+
+procedure TfrmMain.EnsureTabControlSubclassed(APC: TPageControl; ASubclassId: UINT_PTR);
 {$IFDEF WINDOWS}
 begin
+  if (APC <> nil) and APC.HandleAllocated then
+    SetWindowSubclass(APC.Handle, @TabControlDarkSubclassProc, ASubclassId, DWORD_PTR(Self));
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
+
+procedure TfrmMain.ApplyTabChildThemes(ATab: TTabSheet; AForce: Boolean);
+{$IFDEF WINDOWS}
+var
+  Idx: Integer;
+  TargetMode: ShortInt;
+begin
+  if (ATab = nil) or (not ATab.HandleAllocated) then Exit;
+  if ATab = tabExplorer then Idx := 0
+  else if ATab = tabSearch then Idx := 1
+  else if ATab = tabNotepad then Idx := 2
+  else if ATab = tabMemory then Idx := 3
+  else if ATab = tabContextMenu then Idx := 4
+  else if ATab = tabAbout then Idx := 5
+  else Exit;
+
+  if FDarkMode then TargetMode := 1 else TargetMode := 0;
+  if (not AForce) and (FTabControlsThemed[Idx] = TargetMode) then Exit;
+
+  ApplyWin32ChildControlThemes(ATab, FDarkMode);
+  FTabControlsThemed[Idx] := TargetMode;
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
+
+procedure TfrmMain.SplitterDarkPaint(Sender: TObject);
+var
+  Spl: TSplitter;
+  Mid: Integer;
+begin
+  if not (Sender is TSplitter) then Exit;
+  Spl := TSplitter(Sender);
+  Spl.Canvas.Brush.Color := $0024211E;
+  Spl.Canvas.FillRect(Spl.ClientRect);
+  Spl.Canvas.Pen.Color := $003C3834;
+  if Spl.Align in [alLeft, alRight] then
+  begin
+    Mid := Spl.ClientWidth div 2;
+    Spl.Canvas.Line(Mid, 0, Mid, Spl.ClientHeight);
+  end
+  else
+  begin
+    Mid := Spl.ClientHeight div 2;
+    Spl.Canvas.Line(0, Mid, Spl.ClientWidth, Mid);
+  end;
+end;
+
+procedure TfrmMain.EnsureListViewHeaderSubclassed(ALV: TCustomListView; ASubclassId: UINT_PTR);
+{$IFDEF WINDOWS}
+var
+  ParentSubclassId: UINT_PTR;
+begin
   if (ALV <> nil) and ALV.HandleAllocated then
+  begin
     SetWindowSubclass(ALV.Handle, @ListViewHeaderSubclassProc, ASubclassId, DWORD_PTR(Self));
+    if (ALV.Parent <> nil) and ALV.Parent.HandleAllocated then
+    begin
+      case ASubclassId of
+        SUBCLASS_ID_LVRESULTS:     ParentSubclassId := SUBCLASS_ID_LVPARENT_RESULTS;
+        SUBCLASS_ID_SHELLEXPLORER: ParentSubclassId := SUBCLASS_ID_LVPARENT_EXPLORER;
+        SUBCLASS_ID_LVMEMORY:      ParentSubclassId := SUBCLASS_ID_LVPARENT_MEMORY;
+        SUBCLASS_ID_LVCONTEXT:     ParentSubclassId := SUBCLASS_ID_LVPARENT_CONTEXT;
+      else
+        ParentSubclassId := 0;
+      end;
+      if ParentSubclassId <> 0 then
+        SetWindowSubclass(ALV.Parent.Handle, @ListViewParentSubclassProc, ParentSubclassId, DWORD_PTR(Self));
+    end;
+  end;
 end;
 {$ELSE}
 begin
@@ -4786,6 +5631,9 @@ end;
 
 procedure TfrmMain.RefreshListViewTheme(ALV: TCustomListView; ASubclassId: UINT_PTR);
 {$IFDEF WINDOWS}
+const
+  ACE_LVM_SETEXTENDEDLISTVIEWSTYLE = $1036;
+  ACE_LVS_EX_DOUBLEBUFFER          = $00010000;
 var
   hHdr: HWND;
   CurHandle: PtrUInt;
@@ -4798,6 +5646,10 @@ begin
      ((ALV = lvMemory) and (FThemedLVMemory = CurHandle)) or
      ((ALV = lvContextMenu) and (FThemedLVContext = CurHandle)) then
     Exit;
+
+  // Enable Win32 double-buffered ListView rendering for smooth flicker-free hover & selection
+  Windows.SendMessage(ALV.Handle, ACE_LVM_SETEXTENDEDLISTVIEWSTYLE,
+    WPARAM(ACE_LVS_EX_DOUBLEBUFFER), LPARAM(ACE_LVS_EX_DOUBLEBUFFER));
 
   hHdr := ListView_GetHeader(ALV.Handle);
   SafeAllowDarkModeForWindow(ALV.Handle, FDarkMode);
@@ -4867,8 +5719,16 @@ begin
     SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_FRAMECHANGED);
   Windows.SendMessage(ATV.Handle, $031A {WM_THEMECHANGED}, 0, 0);
 
-  if ATV = ShellTreeView1 then FThemedTVSearch := CurHandle
-  else if ATV = ShellTreeViewExplorer then FThemedTVExplorer := CurHandle;
+  if ATV = ShellTreeView1 then
+  begin
+    SetWindowSubclass(ATV.Handle, @TreeViewDarkCornerSubclassProc, SUBCLASS_ID_TV_SEARCH, DWORD_PTR(Self));
+    FThemedTVSearch := CurHandle;
+  end
+  else if ATV = ShellTreeViewExplorer then
+  begin
+    SetWindowSubclass(ATV.Handle, @TreeViewDarkCornerSubclassProc, SUBCLASS_ID_TV_EXPLORER, DWORD_PTR(Self));
+    FThemedTVExplorer := CurHandle;
+  end;
   ATV.Invalidate;
 end;
 {$ELSE}
@@ -7153,12 +8013,18 @@ begin
   mmoAboutFeatures.Lines.Add('   - Context-aware Ctrl+F, F5 and Ctrl+L; Explorer Alt+arrows; Notepad Ctrl+G, F3, Ctrl+H, Ctrl+W.');
   mmoAboutFeatures.Lines.Add('   - Recent Files list (last 10) and Help > Keyboard Shortcuts (F1).');
 
-  lblAboutTitle.Caption := 'Ace''s Utilities  v1.6.1';
+  lblAboutTitle.Caption := 'Ace''s Utilities  v1.6.2';
 
   mmoAboutBuildLog.Lines.Clear;
   mmoAboutBuildLog.Lines.Add('================================================================');
   mmoAboutBuildLog.Lines.Add('ACE''S UTILITIES - BUILD HISTORY & CHANGELOG');
   mmoAboutBuildLog.Lines.Add('================================================================');
+  mmoAboutBuildLog.Lines.Add('');
+  mmoAboutBuildLog.Lines.Add('[v1.6.2] - 2026-12-04');
+  mmoAboutBuildLog.Lines.Add('  * Dark Mode ListView Row Highlight Fix: Eliminated solid #000000 single-cell text-box cutouts inside selected rows across The Real Explorer, File Search, Memory & Notes, and Context Menu Management by handling Win32 NM_CUSTOMDRAW directly with CLR_NONE ($FFFFFFFF), LVS_EX_DOUBLEBUFFER, and authoritative LVM_GETITEMSTATE(LVIS_SELECTED) across every column; disabled bright spreadsheet gridlines in Dark Mode while keeping them in Light Mode.');
+  mmoAboutBuildLog.Lines.Add('  * Complete Native Dark Mode Polish: Custom-painted dark tabs with native icons, hover states, and an active accent bar on both main and About tab strips (while preserving LCL EraseBkgndStack balance and 100% native Light Mode); applied native Windows 11 dark visual themes to all buttons, comboboxes, edits, memos, and SynEdit scrollbars across MainForm and PreviewForm.');
+  mmoAboutBuildLog.Lines.Add('  * Status Bar, TreeView, Splitter & Light Mode Refinements: Removed bright Win95 3D status bar bevels and clock-tick flashes in Dark Mode, added dark TreeView tree lines/expand signs/unfocused selection and H+V scrollbar corner painting, dark splitters, flat elevated About cards, native Light Mode SynEdit selection colors, and ForceLight uxtheme mode when switching back to Light Mode.');
+  mmoAboutBuildLog.Lines.Add('  * Startup INI Guard: Prevented LFM checkbox streaming (cbSubfolders.OnChange) from firing SaveAllOptions before LoadAllOptions completes.');
   mmoAboutBuildLog.Lines.Add('');
   mmoAboutBuildLog.Lines.Add('[v1.6.1] - 2026-12-04');
   mmoAboutBuildLog.Lines.Add('  * Preview Always Fix: Removed the destructive cbExpPreviewAlways.Checked := False inside TfrmPreview.FormHide, which wiped out PreviewAlways=1 on app shutdown, Open in Editor, Search preview toggle, and preview close.');
